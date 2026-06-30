@@ -3,11 +3,29 @@ from PySide6.QtWidgets import (
     QSplitter, QStatusBar, QTabWidget
 )
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 
 from views.discovery_panel import DiscoveryPanel
 from views.log_console import LogConsole
-from views.base_node_view import BaseNodeView
-from views.thermo_view import ThermoView
+from views.can_workbench_view import CanWorkbenchView
+from views.conductor_emulator_view import ConductorEmulatorView
+from views.participant_views import FluidicsView, PhotometerView, StepMotorsView, ThermoParticipantView
+
+
+PARTICIPANT_BY_DEVICE_TYPE = {
+    0x01: "step_motors",
+    0x02: "thermo",
+    0x03: "fluidics",
+    0x04: "photometer",
+}
+
+PARTICIPANT_BY_NODE_ID = {
+    0x20: "step_motors",
+    0x30: "fluidics",
+    0x40: "thermo",
+    0x50: "photometer",
+}
+
 
 class MainWindow(QMainWindow):
     def __init__(self, controller):
@@ -28,11 +46,26 @@ class MainWindow(QMainWindow):
         
         # Workspace with Tabs
         self.tabs = QTabWidget()
-        self.base_view = BaseNodeView()
-        self.thermo_view = ThermoView()
+        self.can_workbench_view = CanWorkbenchView()
+        self.conductor_emulator_view = ConductorEmulatorView()
+        self.thermo_view = ThermoParticipantView()
+        self.step_motors_view = StepMotorsView()
+        self.fluidics_view = FluidicsView()
+        self.photometer_view = PhotometerView()
+        self.participant_views = {
+            "thermo": self.thermo_view,
+            "step_motors": self.step_motors_view,
+            "fluidics": self.fluidics_view,
+            "photometer": self.photometer_view,
+        }
+        self.participant_tab_indexes = {}
         
-        self.tabs.addTab(self.base_view, "Base Info")
-        self.tabs.addTab(self.thermo_view, "Thermo Control")
+        self.tabs.addTab(self.can_workbench_view, "CAN Workbench")
+        self.tabs.addTab(self.conductor_emulator_view, "Conductor Emulator")
+        self._add_participant_tab("thermo", self.thermo_view, "Thermo")
+        self._add_participant_tab("step_motors", self.step_motors_view, "Step Motors")
+        self._add_participant_tab("fluidics", self.fluidics_view, "Fluidics")
+        self._add_participant_tab("photometer", self.photometer_view, "Photometer")
         
         self.h_splitter.addWidget(self.tabs)
         self.h_splitter.setStretchFactor(1, 4)
@@ -49,3 +82,54 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central_widget)
         
         self.statusBar().showMessage("Ready")
+
+    def _add_participant_tab(self, key: str, widget: QWidget, title: str):
+        index = self.tabs.addTab(widget, title)
+        self.participant_tab_indexes[key] = index
+        self.set_participant_online(key, False)
+
+    def set_participant_online(self, key: str, online: bool):
+        index = self.participant_tab_indexes.get(key)
+        view = self.participant_views.get(key)
+        if index is None or view is None:
+            return
+
+        view.set_online(online)
+        color = QColor("#1F8F3A") if online else QColor("#777777")
+        self.tabs.setTabIcon(index, _status_icon(color))
+
+    def update_participants_from_nodes(self, nodes: dict[int, dict]):
+        for key in self.participant_views:
+            self.set_participant_online(key, False)
+
+        for node_id, info in nodes.items():
+            key = participant_key_for_info(node_id, info)
+            if key is None:
+                continue
+            self.participant_views[key].update_identity(info)
+            self.set_participant_online(key, True)
+
+    def select_participant_for_info(self, node_id: int, info: dict):
+        key = participant_key_for_info(node_id, info)
+        if key is None:
+            return
+        self.participant_views[key].update_identity(info)
+        self.set_participant_online(key, True)
+        self.tabs.setCurrentWidget(self.participant_views[key])
+
+
+def participant_key_for_info(node_id: int, info: dict) -> str | None:
+    type_id = info.get("type_id")
+    return PARTICIPANT_BY_DEVICE_TYPE.get(type_id) or PARTICIPANT_BY_NODE_ID.get(node_id)
+
+
+def _status_icon(color: QColor) -> QIcon:
+    pixmap = QPixmap(14, 14)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setBrush(color)
+    painter.setPen(Qt.NoPen)
+    painter.drawEllipse(2, 2, 10, 10)
+    painter.end()
+    return QIcon(pixmap)

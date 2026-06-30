@@ -1,217 +1,28 @@
-# Report on Completed Work & Future Plan: Temperature Sensors Executor
+# Legacy Thermo Executor Report Note
 
-## 1. Objective
+Дата обновления: 2026-06-30
 
-This document summarizes the development process for the new Temperature Sensors Executor (`STM32F103`). The goal is to create a dedicated module capable of reading data from 8x DS18B20 temperature sensors via the 1-Wire protocol and reporting the values via CAN bus. The project is based on the `STM32F103_pumps_valves` project.
+Этот файл больше не является актуальным отчетом по Thermo Executor. Он оставлен
+только как совместимость со старыми ссылками внутри раннего `service_studio`
+прототипа.
 
-## 2. Architectural Decisions
+Актуальный статус Thermo/Sensor Executor и общий DDS-240 baseline читать здесь:
 
--   **MCU:** STM32F103
--   **Sensors:** 8x DS18B20 on a single 1-Wire bus.
--   **Addressing:** A unique, hard-coded `performer_id` of `2` is used for this Executor.
--   **RTOS Structure:** The project utilizes three tasks:
-    1.  `task_can_handler`: For low-level CAN communication.
-    2.  `task_dispatcher`: For processing incoming commands.
-    3.  `task_temp_monitor`: A new dedicated task to manage the DS18B20 sensors, including discovery, periodic polling, **averaging multiple readings**, and storing the results.
--   **Global Variables:** Global variables, including the `g_latest_temperatures` array for sharing data between tasks, are centralized in `app_globals.h` and `app_globals.c`.
+```text
+../../DDS-240_readme/DDS-240_eko_system/DDS-240_ECOSYSTEM_STANDARD.md
+../../DDS-240_readme/DDS-240_eko_system/dds240_global_config.h
+../../DDS-240_readme/DDS-240_eko_system/Thermo/TEMP_SENSORS_EXECUTOR_REPORT.md
+```
 
----
+Ключевые актуальные значения:
 
-## 3. Summary of Completed Work
+```text
+NodeID Thermo:     0x40
+DeviceType Thermo: 0x02
+CAN:               1 Mbit/s, 29-bit Extended ID, strict DLC=8
+Service baseline:  F001, F004, F007 -> ACK -> DATA... -> DONE
+Thermo service:    F101, F102, F103/F105, F104
+```
 
-### 3.1. Phase 1: Project Setup & Configuration
-
--   **Action:** Copied the `STM32F103_pumps_valves` project to `STM32F103_temp_sensors`.
--   **Action:** Renamed all project files (`.ioc`, `.project`, `.launch`) to `STM32F103_temp_sensors` and updated their internal content.
--   **Action:** Assigned a unique `performer_id = 2` in `task_dispatcher.c`.
--   **Status:** Completed.
-
-### 3.2. Phase 2: Driver Implementation
-
--   **Action (CubeMX):** Configured a single GPIO pin for the 1-Wire bus (e.g., `PA0`) as `Output Open-Drain`. Configured a general-purpose timer (`TIM3`) for microsecond delays.
--   **Action (Configuration):** Centralized `DS18B20_MAX_SENSORS` constant in `app_config.h`.
--   **Action (Driver Files):** Created `ds18b20.h` and `ds18b20.c`. Implemented low-level 1-Wire functions (`OneWire_Reset`, `OneWire_WriteBit`, `OneWire_ReadBit`, etc.) and higher-level (stubbed) functions for DS18B20 control.
--   **Status:** Completed.
-
-### 3.3. Phase 3: Application Logic
-
--   **Action (Global Variable):** The global array `float g_latest_temperatures[DS18B20_MAX_SENSORS];` was correctly declared in `app_globals.h` and defined in `app_globals.c`.
--   **Action (New Task):** The new FreeRTOS task, `task_temp_monitor`, was defined and created in `main.c`. The corresponding files `task_temp_monitor.h` and `task_temp_monitor.c` were created with initial logic to periodically trigger sensor measurements, store ROM codes (stubbed), and update `g_latest_temperatures`.
--   **Action (Protocol):** The command `CMD_GET_TEMPERATURE = 0x12` was added to the shared `command_protocol.h`.
--   **Action (Handler):** A `case` for `CMD_GET_TEMPERATURE` was added to `task_dispatcher.c`. This handler reads the pre-calculated temperature from the `g_latest_temperatures` array and sends it back to the Director as a CAN response.
-- **Status:** Completed. The project compiles without errors or warnings.
-
----
-
-## 4. Phase 4: Industrial Refactoring (Benchmark: step_motors_refactored)
-
-This phase focuses on upgrading the communication layer to professional industrial standards (Advanced Level) by adopting the architecture from the `step_motors_refactored` project.
-
-### 4.1. Infrastructure & Protocol Layer (Step 1)
-- [x] Create `App/inc/can_protocol.h` following the benchmark structure (29-bit Extended ID).
-- [x] Define standardized command codes: `0x9011` (SENSOR_GET_TEMP) and `0x9010` (SENSOR_GET_ALL_TEMPS).
-- [x] Update `App/inc/app_queues.h`: Implement `can_rx_queue`, `can_tx_queue`, and `parser_queue` with proper typing.
-- [x] Define Event-Driven flags (`FLAG_CAN_RX`, `FLAG_CAN_TX`) in `app_config.h`.
-
-### 4.2. Transport Layer - CAN Handler (Step 2)
-- [x] Refactor `App/src/tasks/task_can_handler.c` to use `osThreadFlagsWait` (Event-Driven).
-- [x] Implement hardware filtering for `CAN_ADDR_THERMO_BOARD` (динамический ID через AppConfig).
-- [x] Implement standardized response helpers (`CAN_SendAck`, `CAN_SendNack`, `CAN_SendData`, `CAN_SendDone`).
-
-### 4.3. Application Logic - Dispatcher/Parser (Step 3)
-- [x] Refactor `App/src/tasks/task_dispatcher.c` to align with the benchmark's `task_command_parser.c`.
-- [x] Implement full transaction lifecycle (ACK -> DATA -> DONE) for sensor commands.
-- [x] Implement conversion logic for temperature data (`float` to `int16_t` 0.1°C resolution).
-
-### 4.4. System Robustness & Standards
-- [x] Implement error handling for invalid sensor IDs (`CAN_ERR_INVALID_SENSOR_ID`).
-- [x] Verify thread-safe data access between polling and communication tasks.
-- [x] Perform a final code audit against the industrial benchmark.
-
----
-
-## 5. Phase 5: Industrial 1-Wire & DS18B20 Management
-
-This phase focuses on the reliability and precision of the temperature sensing layer on a shared 1-Wire bus.
-## 5. Phase 5: Industrial 1-Wire & DS18B20 Management
-
-### 5.1. Low-Level Driver Enhancement (Phase 5.1) - Согласовано
-- [x] **Direct Register Access (DRA):** Полный отказ от `HAL_GPIO_Init` в рабочих циклах. Использование регистров `BSRR/BRR` (запись) и `IDR` (чтение) для STM32F103. Пин зафиксирован в режиме `Open-Drain`.
-- [x] **Search ROM Algorithm:** Реализация полноценного алгоритма поиска (переписи) всех 64-битных адресов датчиков на шине.
-- [x] **Match ROM Protocol:** Переход на адресный опрос датчиков по их уникальным ID (исключение коллизий на общей шине).
-
-### 5.2. Sensor Management Logic (Task Temp Monitor) - Согласовано
-- [x] **Parallel Polling (Broadcast):** Все датчики запускают измерение одновременно командой `SKIP_ROM` + `0x44`.
-- [x] **Non-blocking Delay:** Ожидание готовности (750мс) реализовано через `osDelay`, не блокируя другие задачи.
-- [x] **Mapping-based Polling:** Задача опрашивает только привязанные ROM ID из таблицы конфигурации (подготовлено).
-
----
-
-## 6. Phase 6: Service Layer & Persistent Storage (Industrial Mapping)
-
-Данная фаза внедряет промышленный стандарт обслуживания "в поле" без необходимости перепрошивки Дирижера.
-
-### 6.1. Persistent Storage (Internal Flash) - Согласовано
-- [x] **Flash Driver (`app_flash`):** Реализация записи/чтения в последнюю страницу Flash.
-- [x] **Config Structure:** Хранение `MagicKey`, `PerformerID`, `Mapping Table` (8x ROM ID) и `CRC16`.
-- [x] **Mutex Protection:** Внедрение `osMutex` для безопасного доступа к `g_app_config`.
-
-### 6.2. Service Protocol (0xFxxx Range) - 100% Completed
-- [x] **Architectural Design:** Внедрена концепция "Identity Object" (Type ID + Unique UID + Instance).
-- [x] **Universal Commands (0xF0xx):** Реализованы `SRV_GET_INFO` (возврат 96-bit UID чипа), `SRV_REBOOT` (Magic Key `0xDEAD`), `SRV_FLASH_COMMIT`.
-- [x] **Thermo-specific Commands (0xF1xx):** Реализованы `SRV_SCAN_1WIRE`, `SRV_GET_PHYS_ID`, `SRV_SET_CHANNEL_MAP`.
-- [x] **Security:** Внедрена проверка Magic Keys и аппаратная фильтрация по DstAddr.
-
-### 6.3. System Integration - 100% Completed
-- [x] **Dispatcher Update:** Полная поддержка сервисных транзакций (ACK -> DATA -> DONE).
-- [x] **Data Integrity:** Расширена структура `ParsedCanCommand_t` (8 байт данных) для ROM ID.
-- [x] **Encapsulation:** Все зависимости и инклуды приведены в соответствие с промышленными стандартами.
-
----
-
-## 7. Current Status & Future Work
-
-- **Status:** 
-    - [x] Phase 4 (Industrial CAN Refactoring) is **100% Completed**.
-    - [x] Phase 5 (1-Wire Implementation) is **100% Completed**.
-    - [x] Phase 6 (Service Layer & Flash Storage) is **100% Completed**.
-- **Result:** Проект полностью соответствует архитектурному стандарту DDS-240 и готов к комплексным тестам.
-
-### 5.3. Error Handling & Diagnostics
-- [ ] Implement `SENSOR_OFFLINE` status reporting via CAN.
-- [ ] Add retry logic for CRC errors.
-- [ ] Implement temperature out-of-range detection.
-
-### 5.4. Initial Driver Audit (March 31, 2026)
-Following a deep code review of `ds18b20.c`, the following findings were recorded:
-- **Strengths:** Microsecond delays using `TIM3` are precise; `CRC8` algorithm is already implemented.
-- **Weaknesses:** GPIO switching via `HAL_GPIO_Init` is too slow for high-speed 1-Wire communication; `DS18B20_Init` is currently a stub that only supports one sensor via `SKIP_ROM`.
-- **Verdict:** The driver is not yet ready for the multi-sensor shared bus (8 sensors). A full implementation of the **Search ROM** algorithm and optimization of GPIO access (Direct Register Access) are required.
-
----
-
-## 6. Testing & Validation Plan
-
-- [x] **Internal Architecture Audit:** Verified compliance with `step_motors_refactored` benchmark.
-- [ ] **1-Wire Multi-Sensor Discovery:** Verify that all 8 sensors are detected and their unique ROM codes are stored.
-- [ ] **Transaction Trace:** Validate the COMMAND-ACK-DATA-DONE flow via CAN analyzer.
-- [ ] **Data Precision:** Confirm 0.1°C resolution in CAN frames.
-
----
-
-## 7. Current Status & Future Work
-
-- **Status:** 
-    - [x] Phase 4 (Industrial CAN Refactoring) is **100% Completed**. Project compiles and follows DDS-240 standards.
-    - [x] Phase 6.4 (Advanced Encapsulation) is **100% Completed**. Global variables removed.
-    - [x] Phase 5.1 & 5.2 (1-Wire Implementation) is **100% Completed**. Sensors polled correctly via Match ROM.
-- **Next Action (Tomorrow):** Start Phase 6.2 (Service Layer) and 6.3 (System Integration) for remote sensor mapping.
-
-
-### 5.1. Protocol Compliance Validation
-- [ ] **Extended ID Test:** Verify correct assembly/disassembly of the 29-bit ID fields.
-- [ ] **Transaction Sequence:** Confirm the COMMAND-ACK-DATA-DONE flow via CAN analyzer.
-- [ ] **Data Precision:** Validate `int16_t` conversion accuracy (25.4°C -> `0x00FE`).
-
-### 5.2. Integration Testing
-- [ ] **End-to-End:** Test communication between the H7 Motherboard (Conductor) and this F103 module.
-- [ ] **Error Handling:** Verify `NACK` generation for invalid requests.
-
----
-
-## 6. Testing Phase (Legacy/Initial)
-
-### 6.1. Update Director for Testing (Archive)
--   **Action:** The Director's (`STM32H723_mother_board`) `command_protocol.h` was updated to include `CMD_GET_TEMPERATURE`.
--   **Action:** The temporary test block in the Director's `task_can_handler.c` was modified to send a `CMD_GET_TEMPERATURE` command for sensor `0` to Performer ID `2`.
--   **Status:** Completed (Initial test setup).
-
-### 6.2. Full Physical Test
--   **Status:** PENDING.
--   **Action:**
-    1.  **Hardware Setup:** Connect via CAN transceivers.
-    2.  **Firmware:** Flash updated firmware to both boards.
-    3.  **Execution:** Power on and verify communication.
-
-    ---
-
-    ## 8. Final Project Status (April 2, 2026)
-
-    ### 8.1. Summary of Advanced Features
-    - **Identity Management:** Unique 96-bit MCU UID is now part of the `SRV_GET_INFO` response.
-    - **Dynamic Addressing:** NodeID is fully configurable via CAN and stored in Flash.
-    - **Transactional Service Layer:** Complete implementation of DDS-240 service range (0xFxxx).
-    - **Benchmark Status:** This project is officially designated as the **"Golden Template"** for industrial CAN executors in the SmartHeater ecosystem.
-
-    ### 8.2. Transfer to Next Modules
-    The architecture (Flash storage, Dynamic CAN filtering, and Service Dispatcher) is ready to be ported to:
-    1. Stepper Motor Boards (`0x20`)
-    2. Pump/Valve Boards (`0x30`)
-    3. Conductor Board (`0x10`)
-
-    ---
-
-## 9. Финальная синхронизация с экосистемой (Апрель 2026) - 100% COMPLETED
-
-Проект приведен к финальному промышленному стандарту согласно аудиту `step_motors_refactored`.
-
-### 9.1. Сетевой уровень (CAN Upgrade)
-*   [x] **Broadcast Support:** bxCAN переведен в режим открытого фильтра. Внедрена программная фильтрация `DstAddr` (NodeID + 0x00) в `task_can_handler.c`.
-*   [x] **TX Reliability (Mailbox Guard):** Реализовано ожидание свободных Mailbox перед отправкой с таймаутом 10мс.
-
-### 9.2. Код-стайл и Стандартизация (Dispatcher)
-*   [x] **Error Constants:** Литералы ошибок заменены на стандартные константы `CAN_ERR_INVALID_KEY`, `CAN_ERR_FLASH_WRITE`, `CAN_ERR_INVALID_PARAM`.
-*   [x] **Factory Reset:** Реализована обработка команды `0xF006` с проверкой Magic Key `0xFACE`.
-
-### 9.3. Целостность данных (Flash & Safety)
-*   [x] **CRC16 Checksum:** Внедрен расчет CRC16 (Poly 0xA001, Modbus) для структуры `AppConfig_t`.
-*   [x] **Encapsulation:** Логика стирания Flash вынесена в `AppConfig_FactoryReset()`.
-
----
-
-## 10. Итоговый статус (6 Апреля 2026)
-
-- **Статус:** **STABLE / PRODUCTION READY**
-- **Архитектура:** DDS-240 Compliant.
-- **Интеграция:** Полная совместимость с Дирижером (H7) и сервисными инструментами экосистемы.
-- **Результат:** Проект утвержден как "Golden Template" для модулей исполнения на базе STM32F103.
+Для Service Studio этот файл не должен использоваться как источник констант или
+контрактов.

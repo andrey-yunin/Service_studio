@@ -1,8 +1,66 @@
 import asyncio
 import struct
 import logging
-from typing import List, Dict
-from core.protocol import CanCmd, CanAddr
+from typing import Dict
+from core.protocol import CanCmd
+
+
+MOCK_EXECUTORS = {
+    0x20: {
+        "addr": 0x20,
+        "type_id": 0x01,
+        "role": "Step Motors",
+        "fw_version": "1.0",
+        "channels": 8,
+        "status": "Online",
+        "uid": "MOTION-MOCK-UID",
+        "last_seen": "mock",
+    },
+    0x30: {
+        "addr": 0x30,
+        "type_id": 0x03,
+        "role": "Fluidics",
+        "fw_version": "1.1",
+        "channels": 16,
+        "status": "Online",
+        "uid": "FLUIDICS-MOCK-UID",
+        "last_seen": "mock",
+    },
+    0x40: {
+        "addr": 0x40,
+        "type_id": 0x02,
+        "role": "Thermo",
+        "fw_version": "1.2",
+        "channels": 8,
+        "status": "Online",
+        "uid": "THERMO-MOCK-UID",
+        "last_seen": "mock",
+    },
+    0x50: {
+        "addr": 0x50,
+        "type_id": 0x04,
+        "role": "Photometer",
+        "fw_version": "0.8",
+        "channels": 8,
+        "status": "Online",
+        "uid": "PHOTOMETER-MOCK-UID",
+        "last_seen": "mock",
+    },
+}
+
+ROLE_BY_DEVICE_TYPE = {
+    0x01: "Step Motors",
+    0x02: "Thermo",
+    0x03: "Fluidics",
+    0x04: "Photometer",
+}
+
+CHANNELS_BY_DEVICE_TYPE = {
+    0x01: 8,
+    0x02: 8,
+    0x03: 16,
+    0x04: 8,
+}
 
 class DiscoveryManager:
     def __init__(self, transaction_manager):
@@ -13,18 +71,9 @@ class DiscoveryManager:
         self.discovered_nodes.clear()
         logging.info("Initiating Network Discovery...")
         
-        # Добавляем демо-узлы СРАЗУ, чтобы в GUI было что-то видно
-        self.discovered_nodes[0x40] = {
-            "addr": 0x40, "type_id": 0x40, "fw_version": "1.2", 
-            "status": "Online", "uid": "AA:BB:CC:DD:11:22:33:44:55:66:77:88"
-        }
-        self.discovered_nodes[0x20] = {
-            "addr": 0x20, "type_id": 0x20, "fw_version": "0.9", 
-            "status": "Online", "uid": "11:22:33:44:AA:BB:CC:DD:EE:FF:00:11"
-        }
-
         # Если шина не подключена или это 'virtual', мы не ждем реальных тайм-аутов
         if not self.tm.transport.bus or self.tm.transport.interface == 'virtual':
+            self.discovered_nodes.update(MOCK_EXECUTORS)
             logging.info("Virtual/Mock mode active. Nodes added instantly.")
             await asyncio.sleep(0.5) # Небольшая пауза для эффекта работы
             return self.discovered_nodes
@@ -53,8 +102,11 @@ class DiscoveryManager:
                 info = {
                     "addr": addr,
                     "type_id": type_id,
+                    "role": ROLE_BY_DEVICE_TYPE.get(type_id, "Executor"),
                     "fw_version": f"{fw_ver >> 8}.{fw_ver & 0xFF}",
-                    "status": "Online"
+                    "channels": CHANNELS_BY_DEVICE_TYPE.get(type_id, "not decoded"),
+                    "status": "Online",
+                    "last_seen": "scan",
                 }
                 self.discovered_nodes[addr] = info
                 logging.info(f"Found Node at 0x{addr:02X}: Type=0x{type_id:02X}, FW={info['fw_version']}")

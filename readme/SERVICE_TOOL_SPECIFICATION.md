@@ -1,139 +1,395 @@
-# Спецификация ПО: Analyzer Service Studio (DDS-240 GUI)
+# Analyzer Service Studio: Product Specification
 
-## 1. Общие сведения
-Настоящий документ описывает требования к разработке графического программного обеспечения (GUI) для настройки, калибровки и диагностики узлов биохимического анализатора, работающих по протоколу DDS-240 (CAN). ПО заменяет ранее планируемую CLI-оболочку для обеспечения более интуитивного взаимодействия с оборудованием.
+Дата baseline: 2026-06-30
 
-## 2. Архитектура программного обеспечения
-Система строится на базе языка **Python 3.10+** с использованием фреймворка **PySide6 (Qt for Python)**.
+## 1. Назначение
 
-### 2.1. Уровни абстракции (Layered Design)
-1.  **Transport Layer (CAN HAL):** Абстракция над физическим адаптером (библиотека `python-can`). Поддержка PCAN, SocketCAN, SLCAN.
-2.  **Protocol Layer (DDS-240 Async Engine):** Асинхронное управление транзакциями (REQ-ACK-DATA-DONE). Реализация через `asyncio` для предотвращения фризов GUI.
-3.  **Device Model Layer (Digital Twins):** Объекты-двойники физических устройств, хранящие текущее состояние (температуры, позиции, конфиг из Flash).
-4.  **UI Layer (Qt View):** Реактивный интерфейс, отображающий состояние "цифровых двойников".
+Analyzer Service Studio - инженерный инструмент DDS-240 для ввода в работу,
+проверки, настройки и диагностики executor-плат и собранного анализатора.
 
-### 2.2. Тип приложения и позиционирование
-Выбор архитектуры **Native Desktop Application (PySide6/Qt)** вместо веб-интерфейса обусловлен следующими критическими требованиями:
-*   **Прямой доступ к железу (Direct Hardware Access):** Нативное ПО взаимодействует с драйверами CAN-адаптеров (PCAN, CANable) напрямую через системные вызовы, обеспечивая минимальные задержки (Latency), что невозможно в стандартном браузере.
-*   **Реактивность реального времени (Real-time UI):** Обработка высокочастотного потока данных (до 200 фреймов/сек) при мониторинге шины требует высокой производительности графического движка для отрисовки графиков и индикации "Warm Finger" без задержек.
-*   **Автономность (Standalone):** ПО должно работать "в поле" без необходимости развертывания локальных серверов или наличия интернет-соединения. Дистрибуция осуществляется в виде единого исполняемого файла (`.exe`).
-*   **Надежность транзакций:** Использование `asyncio` в нативном приложении позволяет гарантированно соблюдать жесткие тайм-ауты протокола DDS-240, не блокируя пользовательский интерфейс.
+Это не операторское приложение, не recipe runner и не замена
+`STM32H723_mother_board` Conductor. Студия должна делать видимым и управляемым
+сервисный слой экосистемы, не обходя safety/policy владельца системы.
 
-### 2.3. Стратегия виртуальной разработки (Digital Twin)
-Для ведения разработки в условиях отсутствия физического макета (платы и CAN-адаптера) применяется стратегия симуляции:
-*   **Virtual CAN Bus:** Использование виртуальной шины (библиотека `python-can` интерфейс `virtual` или `vcan` в Linux).
-*   **Executor Simulator:** Разработка Python-скрипта ("Цифровой двойник"), который полностью имитирует поведение STM32-исполнителя. Скрипт отвечает на сервисные запросы (0xFxxx), генерирует тестовые данные температур и возвращает ошибки (NACK) для проверки стрессоустойчивости GUI.
-*   **Transparent Transition:** Код логики и интерфейса остается неизменным при переходе с виртуальной шины на реальный адаптер (CANable/PCAN) — меняется только строка конфигурации драйвера.
+## 2. Источник истины
 
-## 3. Концепция интерфейса (Modern GUI)
-Вместо иерархических режимов доступа (Cisco-like) используется компонентно-ориентированный интерфейс.
+Канонический контракт берется из общей экосистемы:
 
-### 3.1. Основные рабочие области (Views)
-*   **Discovery Panel (Network Explorer):** Левая панель со списком всех обнаруженных устройств на шине. Группировка по типам (Thermo, Motion). Индикация статуса (Online/Offline).
-*   **Central Workspace:** Контекстно-зависимая область, меняющаяся при выборе устройства.
-*   **Diagnostic Console:** Нижняя панель для вывода системных сообщений, логов транзакций и ошибок (NACK).
-
-### 3.2. Специализированные виджеты (Thermo Specific)
-*   **"Warm Finger" Mapping Tool:** Графическая сетка датчиков. При физическом нагреве датчика соответствующая ячейка в GUI подсвечивается (Heat Map), позволяя инженеру перетащить (Drag & Drop) физический ROM ID в нужный логический канал.
-*   **Live Trend View:** График изменения температуры в реальном времени для выбранных каналов.
-
-## 4. Функциональные требования
-
-### 4.1. Управление конфигурацией (Service Layer)
-| Функция | Описание |
-| :--- | :--- |
-| **Node Scanner** | Автоматический перебор адресов 0x02-0x7F с использованием `SRV_GET_DEVICE_INFO`. |
-| **Identity Verification** | Отображение 96-битного UID, типа устройства и версии прошивки. Сопоставление с локальной базой (Inventory). |
-| **Remote Config** | Изменение NodeID, параметров калибровки и маппинга в RAM устройства. |
-| **Flash Management** | Кнопки "Commit to Flash" (0xF003) и "Factory Reset" (0xF006) с подтверждением через Magic Keys. |
-| **Batch Update** | Возможность прошивки/настройки группы однотипных плат. |
-
-### 4.2. Транзакционная надежность
-*   **Visual Handshake:** Индикация процесса обмена данными (прогресс-бары для многопакетных данных, например UID).
-*   **Error Handling:** Всплывающие уведомления (Toasts) при получении NACK с расшифровкой кода ошибки (например, "Ошибка: Неверный защитный ключ").
-*   **Automatic Retry:** Повторная отправка пакета при потере подтверждения (до 3-х попыток).
-
-## 5. Инвентаризация и "Цифровой паспорт"
-Система поддерживает файлы инвентаризации (`.json`), которые служат "золотым образом" системы.
-
-**Логика сопоставления (The Identity Guard):**
-При подключении к анализатору ПО сравнивает UID обнаруженных плат с файлом инвентаризации.
-*   **Зеленый:** Все совпадает (UID + NodeID).
-*   **Желтый:** UID совпадает, но NodeID изменился (предложение авто-ребинда).
-*   **Красный:** На знакомом NodeID обнаружена чужая плата (UID mismatch). Блокировка операций до выяснения.
-
-## 6. Технический стек и зависимости
-*   **GUI:** PySide6 (Qt 6).
-*   **CAN:** python-can + custom DDS-240 wrapper.
-*   **Async:** `qasync` (интеграция asyncio в событийный цикл Qt).
-*   **Serialization:** `construct` (для парсинга сложных структур данных).
-*   **Data Storage:** SQLite (для хранения истории калибровок и логов).
-
-## 7. Файловая структура проекта (Project Layout)
 ```text
-service_studio/
-├── main.py                 # Инициализация приложения и запуск QEventLoop
-├── assets/                 # Иконки, QSS стили
-├── core/                   # Ядро (DDS-240 Engine)
-│   ├── transport.py        # HAL для CAN
-│   ├── transaction.py      # Асинхронный менеджер транзакций
-│   └── discovery.py        # Логика сканирования сети
-├── models/                 # Цифровые двойники устройств
-│   ├── base_node.py        # Базовый класс (UID, Reboot, Flash)
-│   ├── thermo_node.py      # Модель термоплаты (ROM IDs, Temps)
-│   └── motion_node.py      # Модель моторов (заготовка)
-├── views/                  # UI Компоненты (PySide6 Widgets)
-│   ├── main_window.py      # Главное окно и Layout
-│   ├── discovery_panel.py  # Дерево устройств
-│   ├── thermo_view.py      # Вкладка настройки датчиков
-│   └── log_console.py      # Виджет логов
-└── utils/
-    ├── crc16.py            # Расчет CRC16 для AppConfig_t
-    └── error_mapper.py     # Маппинг кодов ошибок в текст
+../DDS-240_readme/DDS-240_eko_system/dds240_global_config.h
+../DDS-240_readme/DDS-240_eko_system/DDS-240_ECOSYSTEM_STANDARD.md
 ```
 
-## 8. Безопасность и Валидация
-*   **CRC16 Validation:** Перед отправкой команды `FLASH_COMMIT` ПО обязано пересчитать CRC16 структуры настроек и передать её для проверки на стороне исполнителя.
-*   **Critical Confirmations:** Операции `Reboot` и `Factory Reset` требуют двойного подтверждения от пользователя в GUI.
-*   **Read-Only Mode:** Возможность запуска в режиме мониторинга без права изменения настроек.
+Локальные копии протокольных файлов внутри `service_studio/readme` не являются
+источником истины. Если есть противоречие, выигрывает `dds240_global_config.h`.
 
-## 9. Требования к среде разработки (Dev Environment)
+Обязательные значения текущего baseline:
 
-Для обеспечения воспроизводимости сборки и качества кода устанавливаются следующие требования к окружению:
+| Область | Значение |
+|:--------|:---------|
+| CAN bitrate | `1 Mbit/s` |
+| CAN ID | `29-bit Extended` |
+| Executor DLC | strict `DLC=8`, zero padding |
+| Lifecycle | `ACK -> DATA... -> DONE` или `ACK -> NACK` |
+| NodeID Motion | `0x20` |
+| NodeID Fluidics | `0x30` |
+| NodeID Thermo | `0x40` |
+| NodeID Photometer | `0x50` |
+| DeviceType Motion | `0x01` |
+| DeviceType Thermo | `0x02` |
+| DeviceType Fluidics | `0x03` |
+| DeviceType Photometer | `0x04` |
 
-### 9.1. Программный стек
-*   **ОС:** Windows 10/11 (для инженеров на выезде) или Linux (Ubuntu 22.04+) для разработки.
-*   **Python:** Версия 3.10.x - 3.12.x.
-*   **Virtual Env:** Обязательное использование `venv` или `poetry` для изоляции зависимостей.
-*   **IDE:** VS Code (с плагинами Python, Qt) или PyCharm Professional.
-*   **UI Design:** Qt Designer (входит в PySide6) для визуального редактирования `.ui` файлов.
+Важно: `NodeID` и `DeviceType` не одно и то же. Например Thermo имеет
+`NodeID=0x40`, но `DeviceType=0x02`.
 
-### 9.2. Аппаратные интерфейсы (Hardware HAL)
-Разработчик должен иметь доступ как минимум к одному из поддерживаемых адаптеров:
-*   **Peak-System PCAN-USB ISO (IPEH-002022):** **Рекомендуемый стандарт** для промышленной эксплуатации и обслуживания "в поле". 
-    *   *Обоснование:* Наличие гальванической развязки (до 500В) защищает управляющий ПК от земляных петель и пробоев силовой части анализатора (моторы, нагреватели). Обеспечивает максимальную стабильность при высоких электромагнитных помехах (EMI).
-*   **CANable / CandleLight:** Допустимый бюджетный вариант для этапа разработки "на столе" (Dev-Stage). Требует осторожности при подключении к силовой шине из-за отсутствия изоляции в базовых версиях.
-*   **Virtual CAN (vcan):** Для отладки логики транзакций в среде Linux (Ubuntu) без физического подключения к шине.
+## 3. Рабочие процессы Studio
 
-### 9.3. Линтинг и проверка качества (Quality Gates)
-*   **Форматирование:** `black` (стандарт экосистемы).
-*   **Проверка типов:** `mypy` (строгая типизация для `DDS-240 Engine`).
-*   **Линтер:** `ruff` или `flake8`.
-*   **Тестирование:** `pytest` для Unit-тестов логики транзакций и парсеров.
+Studio имеет три глобальных рабочих процесса. Это не transport backend и не
+CAN-топология, а смысловой режим сессии инженера.
 
-### 9.4. Сборка и дистрибуция
-*   **PyInstaller / Nuitka:** Для компиляции в автономный `.exe` файл, не требующий установки Python на компьютер сервисного инженера.
-*   **GitHub Actions:** Настроенный CI для автоматической сборки релизов при пуше тегов.
+### 3.1. Monitoring / Statistics
 
-## 10. Пакет документов для интеграции (Migration Kit)
+Read-only процесс. Studio ничего не отправляет в шину или service endpoint.
+CAN-адаптер в этом процессе работает как passive listener и сборщик статистики.
+Если на executor-шине активен реальный H723 Conductor, это базовый безопасный
+режим Studio.
 
-При переходе в новую рабочую директорию для разработки ПО (Python Project), для быстрой интеграции ассистента необходимо наличие следующих документов:
+Назначение процесса:
 
-1.  **[SERVICE_TOOL_SPECIFICATION.md](./SERVICE_TOOL_SPECIFICATION.md)** — Текущее ТЗ (этот документ).
-2.  **[SERVICE_INFRASTRUCTURE_CONCEPT.md](./SERVICE_INFRASTRUCTURE_CONCEPT.md)** — Архитектурные принципы и модель безопасности.
-3.  **[can_protocol.h](../App/inc/can_protocol.h)** — Актуальные коды команд и ошибок из прошивки (источник истины для парсеров).
-4.  **[TEMP_SENSORS_EXECUTOR_REPORT.md](./TEMP_SENSORS_EXECUTOR_REPORT.md)** — Статус реализации железной части для понимания текущих возможностей.
-5.  **[CAN_Protocol_Application_Layer](../readme/Commands_API/CAN_Protocol/3_Application_Layer.md)** — Описание жизненного цикла транзакций (ACK-DATA-DONE).
+- пассивное прослушивание работающей системы;
+- live decode CAN traffic;
+- сбор counters/statistics за период;
+- фиксация `format issue`, bus errors, активных NodeID;
+- графики, таблицы, timeline и отчет за интервал наблюдения.
 
----
-*Версия 2.1 (Simulation Edition). Обновлено: 6 апреля 2026 г.*
+Внутренне процесс делится на:
+
+- `Live Frames`: raw/decoded frames в хронологии capture;
+- `Statistics`: производные counters, rates, deltas, summaries;
+- `Report`: человекочитаемый и machine-readable артефакт сессии.
+
+### 3.2. Service Diagnostics / Debug
+
+Активная инженерная диагностика. Studio отправляет диагностические/service
+команды и анализирует ответы.
+
+Назначение процесса:
+
+- `F001/F004/F007` smoke-test;
+- чтение inventory/UID/status;
+- проверка timeout/NACK/error paths;
+- доменные bench-проверки без постоянного изменения конфигурации;
+- помощь инженеру принять решение по результатам ответа платы.
+
+Этот процесс требует transaction engine: `TX COMMAND -> RX ACK/DATA/DONE` или
+`TX COMMAND -> RX ACK/NACK`.
+
+Первый сценарий процесса - `System Scan`: безопасная широковещательная
+диагностика присутствия исполнителей из вкладки `Conductor Emulator`.
+
+```text
+tab:    Conductor Emulator
+button: System Scan
+sender: Conductor-compatible emulator 0x10
+TX:     F001 GET_DEVICE_INFO, dst=0x00 broadcast, src=0x10
+window: response collection window, default 1000 ms
+result: responders/inventory table
+```
+
+`System Scan` не является перебором адресов `0x02..0x7F`. Studio отправляет
+один broadcast request и собирает ответы от реальных `src NodeID`.
+Команды `F004`, `F007` и configuration actions в этот сценарий не входят.
+Перед отправкой Studio проверяет, что SocketCAN interface существует и link up.
+Все TX/RX кадры `System Scan` пишутся в общий CAN bus log и видны в
+`CAN Workbench`.
+
+### 3.3. Configuration / Commissioning
+
+Процесс изменения persistent/system configuration.
+
+Назначение процесса:
+
+- назначение NodeID;
+- channel/resource mapping;
+- сервисные настройки;
+- проверка before/after;
+- commit во flash;
+- отчет о примененном change-set.
+
+Требования:
+
+- явно показывать target UID/NodeID;
+- отделять RAM-only изменения от flash-commit;
+- выполнять readback verification;
+- сохранять отчет о том, что было изменено и подтверждено.
+
+## 4. Топологии подключения
+
+Рабочий процесс и топология подключения являются разными осями:
+
+```text
+Process:   Monitoring / Diagnostics / Configuration
+Topology:  CAN Passive Monitor / Bench Conductor Emulator / Analyzer Through Conductor
+```
+
+### 4.1. Bench Direct CAN
+
+Изолированный стенд, PC подключен напрямую к executor-шине через PCAN,
+CANable/CandleLight или SocketCAN. В этом режиме Studio работает как
+`Bench Conductor Emulator`: формирует executor-level CAN commands от имени
+Conductor-compatible source `0x10`, а CAN-адаптер является только transport.
+
+Назначение режима:
+
+- первичная проверка платы после прошивки;
+- discovery/inventory;
+- `F001/F004/F007` smoke-test;
+- настройка NodeID и Flash-config;
+- Thermo 1-Wire mapping и warm finger;
+- доменные сервисные проверки на стенде.
+
+Ограничение: режим `Bench Conductor Emulator` не используется параллельно с
+активным настоящим Conductor на той же executor-шине. Реальный H723 должен быть
+отсутствовать, отключен или находиться в согласованном silent/service-suspended
+state.
+
+### 4.2. Analyzer Through Conductor
+
+Собранный анализатор с H723 Conductor как владельцем system safety, Host policy,
+recovery и маршрутизации.
+
+Назначение режима:
+
+- чтение inventory и health через утвержденный сервисный путь;
+- прикрепление diagnostic snapshots к сервисному отчету;
+- запуск только тех сервисных процедур, которые разрешены Conductor policy;
+- отображение состояния анализатора без прямого обхода H723.
+
+Ограничение: опасные действия не отправляются напрямую executor-платам в обход
+Conductor на собранном анализаторе.
+
+Будущий активный слой для полной системы будет отдельным:
+
+```text
+Service Studio Host Emulator -> USB -> real H723 Conductor -> CAN -> Executors
+```
+
+В этом сценарии CAN-адаптер используется для пассивной корреляции и статистики,
+а не для прямого командования исполнителями:
+
+```text
+Studio Host Emulator -> USB -> Conductor -> CAN -> Executors
+                                  |
+CAN adapter listens only <--------+
+```
+
+## 5. Session Timeline and Report Layer
+
+`Session Timeline` - общий событийный слой для всех рабочих процессов.
+Он не является отдельным режимом, а служит источником для live таблиц,
+статистики, графиков и отчетов.
+
+Минимальное событие timeline:
+
+```text
+timestamp
+session_id
+process
+topology
+source
+event_type
+raw_frame / adapter_snapshot / transaction_step / configuration_step
+decoded_fields
+severity
+notes
+```
+
+Назначение timeline:
+
+- связывать raw frames, decoded fields, adapter state и counters;
+- строить live таблицы и графики из одного источника;
+- формировать markdown/JSON/CSV отчеты;
+- сохранять session artifacts для диагностики за период времени;
+- не терять события при `Pause View`, фильтрах или смене вкладки.
+
+## 6. Базовые функции
+
+### 6.1. CAN Adapter Workbench
+
+Первый базовый инструмент Studio заменяет ручной терминальный workflow инженера
+для CAN-адаптера:
+
+- проверка наличия и состояния SocketCAN интерфейса;
+- настройка `can0` под DDS-240: `bitrate=1000000`, `restart-ms=100`,
+  `loopback=off`;
+- безопасный запуск настройки через `pkexec` и узкий helper script;
+- безопасное выключение линка через `Bring Down Link` и тот же allowlisted helper;
+- вкладки `Setup preview` и `Default settings` для сравнения текущей
+  настраиваемой команды с базовым DDS-240 adapter profile;
+- отображение `ERROR-ACTIVE`, `ERROR-PASSIVE`, `BUS-OFF`;
+- отображение `ip -details -statistics link show can0`;
+- baseline/delta для error statistics;
+- live bus listen;
+- raw log в стиле `candump`;
+- structured decode по полям CAN ID и payload;
+- нейтральное отображение кодов без локальной подписи: `no local label`;
+- визуальная подсветка `TX` и `format issue`;
+- фильтры live-таблицы;
+- `Pause`/`Autoscroll`;
+- копирование выбранной строки;
+- сохранение markdown/JSON лога с session header.
+
+Привилегированные действия:
+
+```text
+Service Studio -> pkexec -> scripts/init_can.sh -> ip link
+```
+
+Studio не видит и не хранит пароль. Пароль вводится только в системном PolicyKit
+окне. Прямой `sudo` из GUI запрещен.
+
+### 6.2. CAN Protocol Workbench
+
+Минимальный нижний слой приложения:
+
+- подключение к `python-can` backend;
+- сборка и разбор 29-bit CAN ID;
+- отображение priority, message type, dst, src;
+- strict `DLC=8` для executor bus;
+- человекочитаемый raw frame log;
+- декодирование `ACK`, `NACK`, `DATA`, `DONE`, `LOG`;
+- обнаружение late/stale DATA после `DONE/NACK`.
+
+### 6.3. Discovery и Inventory
+
+Обязательные service-команды:
+
+| Command | Назначение |
+|:--------|:-----------|
+| `0xF001 GET_DEVICE_INFO` | DeviceType, FW, channel count, начало UID |
+| `0xF004 GET_UID` | полный MCU UID |
+| `0xF007 GET_STATUS` | common health metrics `0x0001..0x0012` |
+
+Inventory должен хранить:
+
+- UID платы;
+- текущий NodeID;
+- DeviceType;
+- firmware version;
+- channel/resource count;
+- назначение платы в анализаторе;
+- историю smoke-test и обслуживания.
+
+Первичное bench-обнаружение выполняется через `System Scan` во вкладке
+`Conductor Emulator`:
+
+```text
+Broadcast F001 GET_DEVICE_INFO -> response window -> responders inventory
+```
+
+Ожидаемые участники текущей экосистемы:
+
+| Role | NodeID | DeviceType |
+|:-----|:-------|:-----------|
+| Step Motors / Motion | `0x20` | `0x01` |
+| Fluidics | `0x30` | `0x03` |
+| Thermo | `0x40` | `0x02` |
+| Photometer | `0x50` | `0x04` |
+
+Если участник ответил на `System Scan`, его вкладка может показывать зеленый
+online-индикатор. Если ответа нет, индикатор остается серым.
+
+### 6.4. Health и Diagnostics
+
+`F007 GET_STATUS` является текущим обязательным health baseline. Студия должна
+уметь показывать значения и дельты метрик:
+
+```text
+0x0001..0x0012 common executor/CAN health metrics
+```
+
+`F020 GET_DIAG_CAPS` и `F021 GET_DIAG_BLOCK` являются roadmap/read-only
+engineering diagnostics layer. UI может проектироваться с учетом этих команд,
+но не должен считать их обязательными для текущих executor-плат.
+
+### 6.5. Smoke-Test Runner
+
+Целевой smoke-test уровень A:
+
+- `GET_DEVICE_INFO`;
+- `GET_UID`;
+- strict `DLC=8`;
+- foreign destination timeout/no ACK;
+- ACK/DATA/DONE ordering;
+- unknown command -> NACK;
+- invalid channel/resource -> NACK;
+- invalid magic key -> NACK;
+- final `GET_STATUS` baseline.
+
+Отчет smoke-test должен быть пригоден для приложения к сервисной документации.
+
+## 7. Доменные плагины
+
+Доменные экраны строятся только поверх общего protocol/transaction/inventory
+слоя.
+
+| Plugin | Первый смысловой объем |
+|:-------|:-----------------------|
+| Thermo | `F101..F105`, 1-Wire scan, ROM IDs, channel map, warm finger |
+| Step Motors | inventory, status, limits/faults после утверждения diag blocks |
+| Fluidics | bench checks насосов/клапанов с явным safety mode |
+| Photometer | inventory, calibration/status/ADC diagnostics после стабилизации контракта |
+
+Доменные плагины не должны менять общий transaction lifecycle.
+
+## 8. UI Требования
+
+Первая версия UI должна быть инженерной, а не демонстрационной:
+
+- слева network/inventory tree;
+- сверху выбранный connection profile и текущий режим;
+- центр: выбранный node/plugin;
+- снизу: raw/decoded CAN log;
+- отдельная вкладка для `F007` health metrics;
+- явные статусы `ACK timeout`, `DONE timeout`, `NACK`, `late DATA`;
+- опасные действия только с подтверждением и видимым target NodeID/UID.
+
+## 9. Safety Boundaries
+
+Service Studio не принимает технологические решения вместо Conductor.
+
+Запрещено для baseline:
+
+- выполнять recipe sequencing;
+- считать executor `DATA` прямым Host API response;
+- смешивать service/recovery responses с активной Host operation;
+- запускать опасные domain actions на собранном анализаторе в обход H723;
+- расширять `F007` driver internals без изменения общего стандарта.
+
+## 10. Технический стек
+
+| Слой | Технология |
+|:-----|:-----------|
+| GUI | PySide6 / Qt |
+| CAN | python-can |
+| Async | asyncio + qasync |
+| Linux CAN setup | SocketCAN `ip link` через `pkexec` helper |
+| Parsing | стандартные `struct`/dataclass, при необходимости `construct` |
+| Tests | pytest |
+| Packaging | PyInstaller или Nuitka после стабилизации API |
+
+## 11. Текущее состояние проекта
+
+На 2026-06-30 проект является прототипом GUI:
+
+- `main.py` запускается после удаления поврежденного хвоста;
+- есть mock discovery и Thermo view;
+- добавлена первая инженерная вкладка `CAN Workbench`;
+- добавлен application/domain/infrastructure baseline для adapter setup,
+  SocketCAN statistics, live monitor, DDS-240 frame decode и log export;
+- protocol constants частично устарели;
+- transaction manager не полностью соответствует текущему DDS-240 baseline;
+- документация переписана под актуальную концепцию;
+- следующий технический этап после физической проверки адаптера - выровнять
+  `core/protocol.py` с `dds240_global_config.h`.

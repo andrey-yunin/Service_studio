@@ -1,119 +1,489 @@
-# Концепция сервисной инфраструктуры и унифицированного протокола (DDS-240)
+# Service Studio Infrastructure Concept
 
-## 1. Введение
-Настоящий документ описывает архитектурный подход к созданию сервисного программного обеспечения для обслуживания биохимического анализатора. Основная цель — обеспечить единый интерфейс доступа ко всем узлам системы (исполнителям) через общую шину CAN, используя стандартизированный набор сервисных команд.
+Дата baseline: 2026-06-30
 
-## 2. Уровни архитектуры сервисного ПО (PC Side)
+## 1. Базовая идея
 
-Для обеспечения масштабируемости и надежности, ПО верхнего уровня (Service Tool) должно быть разделено на следующие слои:
+Service Studio должна стать инженерной оболочкой над сервисным контрактом
+DDS-240. Ее ценность не в красивой панели управления, а в том, что она
+одинаково видит все executor-платы через общий transport/transaction/inventory
+слой и не смешивает низкоуровневые executor responses с Host API.
 
-### 2.1. Транспортный слой (CAN Gateway)
-*   Абстракция над аппаратным интерфейсом (USB-CAN, Ethernet-CAN).
-*   Обеспечивает прием/передачу сырых 29-битных фреймов.
+Архитектура строится снизу вверх:
 
-### 2.2. Слой транзакций (Transaction Manager)
-*   Управляет жизненным циклом команд согласно протоколу DDS-240.
-*   Отслеживает последовательность: **COMMAND -> ACK -> [DATA] -> DONE**.
-*   Реализует механизмы тайм-аутов (ожидание ответа от узла).
-*   Обеспечивает потокобезопасность при обращении к разным узлам шины.
+```text
+Presentation / Qt UI
+-> Application Services
+  -> Domain Models / DDS-240 Decoder
+  -> Infrastructure Ports
+    -> Linux SocketCAN / python-can / pkexec helper
+```
 
-### 2.3. Слой абстракции устройств (Device Abstraction Layer - DAL)
-*   **Универсальный узел (Base Node):** Реализует общие функции (0xF0xx), доступные на любой плате (Reboot, Info, Flash Commit).
-*   **Специфические плагины (Device Plugins):** Расширяют базовый узел командами конкретного типа (Motion, Thermo, Fluidic).
-*   ПО автоматически подгружает нужный плагин после идентификации типа устройства.
+Строгое правило: UI не вызывает `ip`, `candump`, `sudo`, `pkexec`,
+`python-can` и не парсит DDS-240 CAN ID напрямую. UI работает только через
+application API.
 
-## 3. Механизм обнаружения и топология (Discovery)
+## 2. Роли в экосистеме
 
-Система строится на принципе динамического обнаружения узлов:
-1.  **Bus Scan:** Сервисное ПО опрашивает диапазон адресов (0x02 - 0x7F) универсальной командой `SRV_GET_DEVICE_INFO (0xF001)`.
-2.  **Identification:** Каждый узел возвращает структуру, содержащую:
-    *   `Device Type ID` (например: 0x40 - Thermo, 0x20 - Motion).
-    *   `Firmware Version`.
-    *   `Unique Serial Number` (из MCU UID).
-3.  **Topology Map:** ПО строит дерево устройств, доступных для настройки.
+### 2.1. Что делает Studio
 
-## 4. Единое командное пространство (0xFxxx Service Range)
+- подключается к CAN или к Conductor service endpoint;
+- выполняет discovery;
+- читает UID, DeviceType, firmware, channel count;
+- читает `F007` health metrics;
+- запускает утвержденные bench/service процедуры;
+- собирает инженерный отчет;
+- помогает инженеру увидеть причину timeout/NACK/recovery.
 
-Использование 16-битных кодов команд в сервисном диапазоне `0xFxxx` позволяет избежать конфликтов между разными типами оборудования:
+### 2.2. Чего Studio не делает
 
-| Диапазон | Группа | Описание |
-| :--- | :--- | :--- |
-| **0xF0xx** | **Universal** | Общие для всех: перезагрузка, инфо, сохранение во Flash. |
-| **0xF1xx** | **Thermo** | Специфика DS18B20: скан шины, маппинг ROM ID. |
-| **0xF2xx** | **Motion** | Специфика ШД: токи, лимиты, калибровка "дома". |
-| **0xF3xx** | **Fluidics** | Специфика насосов: калибровка объема, тесты герметичности. |
+- не заменяет Conductor;
+- не исполняет recipes;
+- не формирует Host-level policy;
+- не принимает safety decisions вместо H723;
+- не меняет executor protocol без изменения общей документации.
 
-## 5. Концепция "Warm Finger" (Интерактивная инсталляция)
+## 3. Рабочие процессы и timeline
 
-Для минимизации ошибок при сборке и обслуживании, ПО поддерживает интерактивный маппинг:
-1.  **Discovery:** ПО получает список всех физических датчиков/акторов на плате.
-2.  **Stimulation:** Инженер физически воздействует на компонент (нагревает датчик пальцем, нажимает концевик, прокручивает мотор).
-3.  **Feedback:** ПО визуально выделяет компонент, на котором изменились данные.
-4.  **Binding:** Инженер назначает этому компоненту логическую роль в системе (например, "Датчик инкубатора 1") и фиксирует это командой `SET_CHANNEL_MAP`.
+Studio разделяет рабочий процесс инженера и топологию подключения.
 
-## 6. Преимущества подхода
-*   **Универсальность:** Один сервисный кабель и одна программа для всего анализатора.
-*   **Масштабируемость:** Добавление новой платы требует только создания нового плагина в ПО, не затрагивая архитектуру связи.
-*   **Безопасность:** Сервисные команды отделены от операционных, что предотвращает случайное изменение настроек в рабочем цикле.
+Рабочие процессы:
 
----
+```text
+Monitoring / Statistics
+Service Diagnostics / Debug
+Configuration / Commissioning
+```
 
-## 7. Модель доступа и безопасности (Hardware Access & Security)
+Топологии подключения:
 
-### 7.1. Аппаратная фильтрация и адресная изоляция
-Для обеспечения детерминированности системы и исключения коллизий применяется жесткая фильтрация трафика:
-*   **Hardware Filtering:** Каждый исполнитель (Executor) настраивает аппаратные фильтры CAN-контроллера (bxCAN) на свой уникальный `Destination Address`. Сообщения, адресованные другим узлам, отсекаются на уровне кремния, не нагружая CPU.
-*   **Broadcast (0x00):** Допускается только для системных команд (например, `EMERGENCY_STOP`), которые должны быть обработаны всеми узлами одновременно.
+```text
+CAN Passive Monitor / Statistics Collector
+Bench Conductor Emulator
+Analyzer Through Conductor
+```
 
-### 7.2. Объектная модель данных (Object Dictionary)
-Доступ к параметрам железа унифицирован через структуру "Индекс/Суб-индекс" (по аналогии с CANopen):
-*   **Индекс (16 бит):** Группирует объекты по функционалу (0xF1xx — термометрия, 0xF2xx — моторы).
-*   **Суб-индекс (8 бит):** Указывает на конкретный экземпляр (датчик №3) или параметр (коэффициент калибровки).
-*   Это позволяет ПО верхнего уровня работать с абстрактными "объектами устройства", упрощая автоматизацию сервисных процедур.
+Один и тот же процесс может выполняться в разных топологиях, но с разными
+safety/policy правилами. Например `Configuration / Commissioning` на
+изолированном bench и в собранном анализаторе через H723 не должны иметь
+одинаковую policy.
 
-### 7.3. Транзакционная надежность (The Handshake)
-Сервисный слой гарантирует доставку и исполнение через жизненный цикл транзакции:
-1.  **Request (REQ):** ПО верхнего уровня инициирует запрос.
-2.  **Acknowledge (ACK):** Узел обязан подтвердить получение и валидность команды в течение фиксированного тайм-аута (<100 мс). Если ACK не получен — узел считается `Offline`.
-3.  **Completion (DONE/DATA):** Возврат результата или подтверждение физического завершения операции.
-4.  **Error Handling (NACK):** Если параметры невалидны или состояние узла не позволяет выполнить команду, возвращается код ошибки.
+### 3.1. Monitoring / Statistics
 
-### 7.4. Защита критических операций (Magic Keys)
-Для предотвращения случайного повреждения системы опасные команды требуют передачи **защитного ключа (Magic Key)** в поле данных:
-*   `SRV_REBOOT`: требует `0xDEAD`.
-*   `SRV_FACTORY_RESET`: требует `0xFACE`.
-*   `SRV_FLASH_COMMIT`: требует совпадения контрольной суммы RAM-конфигурации.
+Read-only процесс. Studio ничего не отправляет, а только наблюдает систему.
+В этой роли CAN-адаптер является сборщиком статистики и passive bus listener.
+Если на шине есть реальный H723 Conductor, Studio не отправляет executor
+commands через CAN-адаптер.
 
-### 7.5. Валидация состояния (State Guard)
-Исполнитель на программном уровне блокирует сервисный доступ, если он противоречит безопасности:
-*   Запрет маппинга или калибровки во время выполнения рабочего цикла анализатора.
-*   Валидация диапазонов (например, блокировка установки температуры выше физического предела безопасности).
+Содержит два подслоя:
 
----
+- `Live Bus Monitor`: raw/decoded frames в физической хронологии шины;
+- `Statistics / Analytics`: counters, deltas, rates, active nodes, graphs,
+  summaries and reports за период.
 
-## 8. Идентификация и типизация узлов (Identity & UID Management)
+Текущий `CAN Workbench` является первым baseline этого процесса.
 
-Для однозначного распознавания роли платы в системе используется трехуровневая модель идентификации:
+### 3.2. Service Diagnostics / Debug
 
-### 8.1. Заводской идентификатор (MCU UID) — 96 бит
-*   **Источник:** Уникальный серийный номер чипа STM32 (Unique Device ID), прошитый на заводе.
-*   **Назначение:** "Отпечаток пальца" конкретного экземпляра железа. Позволяет отличить две идентичные платы друг от друга, даже если у них совпадают сетевые адреса (коллизия).
+Активная инженерная диагностика. Studio отправляет диагностические команды и
+анализирует ответы. Этот процесс требует transaction engine и не должен
+подменяться raw monitor-логикой.
 
-### 8.2. Тип устройства (Device Type ID) — 8 бит
-*   **Источник:** Жестко прописывается в коде прошивки (Hardcoded).
-*   **Назначение:** Определяет функциональную роль платы на шине.
-    *   `0x40` — Плата термометрии (Thermo Board).
-    *   `0x20` — Плата управления шаговыми двигателями (Motion Board).
-    *   `0x30` — Плата управления жидкостной системой (Fluidic Board).
-*   ПО верхнего уровня использует этот ID для выбора соответствующего плагина управления.
+Минимальная форма:
 
-### 8.3. Логический сетевой адрес (Node ID / Performer ID) — 8 бит
-*   **Источник:** Хранится в `AppConfig` (Flash).
-*   **Назначение:** Адрес для операционного обмена в рабочем цикле. Может быть изменен сервисным ПО для устранения коллизий или переназначения ролей.
+```text
+TX COMMAND
+RX ACK
+RX DATA...
+RX DONE
+```
 
-### 8.4. Структура ответа на запрос идентификации (SRV_GET_DEVICE_INFO)
-При получении команды `0xF001` узел обязан вернуть пакет данных:
-1.  **Device Type ID:** (1 байт) — Роль платы.
-2.  **FW Version:** (2 байта) — Версия ПО (Major.Minor).
-3.  **Unique UID:** (12 байт) — Заводской номер чипа (передается в нескольких DATA-фреймах).
-4.  **Hardware Config:** (1 байт) — Количество активных каналов (например, 8 датчиков).
+или:
+
+```text
+TX COMMAND
+RX ACK
+RX NACK
+```
+
+Пока transaction rules не вводятся в нижний `CAN Workbench`; они относятся к
+следующему слою.
+
+Первый элемент процесса находится во вкладке `Conductor Emulator` и запускается
+кнопкой `System Scan`. Это не каталог всех команд, а сетевая диагностика
+присутствия исполнителей от имени bench-эмулятора дирижера:
+
+```text
+System Scan
+-> TX F001 GET_DEVICE_INFO dst=0x00 src=0x10
+-> response window
+-> responders inventory
+```
+
+Текущий implementation baseline уже содержит code path реальной отправки
+`F001` через SocketCAN. Перед открытием CAN socket Studio проверяет наличие
+adapter interface и `link up`; физическая bench-проверка с executor-платой
+остается отдельным acceptance step.
+
+Broadcast request не создает обычную transaction на `NodeID=0x00`: ответы
+приходят от фактических source NodeID исполнителей. Поэтому результат
+группируется по `src NodeID`, а не по broadcast destination.
+
+Диагностика конкретного участника экосистемы находится не в broadcast panel, а
+во вкладке участника:
+
+```text
+Thermo / Step Motors / Fluidics / Photometer
+```
+
+После `System Scan` online-индикатор вкладки участника становится зеленым,
+если соответствующий NodeID/DeviceType ответил на `F001`.
+
+### 3.3. Configuration / Commissioning
+
+Процесс изменения конфигурации системы: NodeID, mapping, service settings,
+flash commit.
+
+Правило: persistent action выполняется только как change-set:
+
+```text
+prepare -> apply -> verify/readback -> commit/report
+```
+
+До flash commit Studio должна явно показывать, что изменение RAM-only.
+
+### 3.4. Session Timeline
+
+`Session Timeline` - общий источник событий для live-таблиц, статистики,
+графиков и отчетов. Это не отдельный режим, а сквозной слой.
+
+Минимальные типы событий:
+
+- raw CAN frame;
+- decoded CAN frame;
+- adapter snapshot;
+- statistics snapshot;
+- transaction step;
+- configuration step;
+- user note;
+- export/report checkpoint.
+
+Свойства события:
+
+```text
+timestamp
+session_id
+process
+topology
+source
+event_type
+raw_data
+decoded_fields
+severity
+notes
+```
+
+Фильтры и `Pause View` работают только на отображении timeline. Они не должны
+удалять события из session storage.
+
+## 4. Слои приложения
+
+### 4.1. Presentation Layer
+
+Ответственность:
+
+- отображать adapter state, bus monitor, health deltas и logs;
+- передавать пользовательские действия в application services;
+- не выполнять shell/CAN/protocol operations напрямую.
+
+Модули:
+
+```text
+views/can_workbench_view.py
+views/adapter_panel.py
+views/bus_monitor_panel.py
+views/bus_health_panel.py
+```
+
+### 4.2. Application Services
+
+Ответственность:
+
+- предоставлять UI понятные use-cases;
+- связывать infrastructure ports с domain decoder/model;
+- управлять bus log и statistics baseline;
+- писать события в session timeline/report layer;
+- скрывать детали `ip`, `python-can`, `pkexec`.
+
+Основной сервис первого этапа:
+
+```text
+application/can_workbench_service.py
+```
+
+### 4.3. Domain Layer
+
+Ответственность:
+
+- чистые dataclasses adapter/frame/statistics;
+- DDS-240 decode без Qt, subprocess и железа;
+- build/parse 29-bit Extended CAN ID;
+- decode message type/subtype;
+- формировать человекочитаемое описание frame.
+
+Модули:
+
+```text
+domain/adapter_models.py
+domain/can_frame.py
+domain/dds240_decoder.py
+```
+
+Domain не решает, успешна ли команда на уровне workflow. Он только описывает и
+декодирует данные.
+
+### 4.4. Infrastructure Ports
+
+Ответственность:
+
+- Linux SocketCAN state/statistics;
+- `python-can` raw frame monitor;
+- privileged helper execution through `pkexec`;
+- no UI imports.
+
+Модули:
+
+```text
+infrastructure/socketcan_adapter.py
+infrastructure/python_can_monitor.py
+infrastructure/privileged_runner.py
+scripts/init_can.sh
+```
+
+### 4.5. CAN Adapter Workbench
+
+Это первый реализуемый use-case Studio.
+
+Закрывает ручной терминальный workflow:
+
+```bash
+sudo ip link set can0 down
+sudo ip link set can0 type can bitrate 1000000 restart-ms 100 loopback off
+sudo ip link set can0 up
+candump can0
+ip -details -statistics link show can0
+```
+
+Root policy:
+
+```text
+Studio -> pkexec -> scripts/init_can.sh -> ip link
+```
+
+Studio не видит и не хранит пароль. Ввод пароля выполняет PolicyKit.
+
+### 4.6. Transport Layer
+
+Ответственность:
+
+- backend `python-can`;
+- profile `socketcan`, `pcan`, `slcan`, `virtual`;
+- bitrate `1 Mbit/s` для executor bus;
+- raw RX/TX stream;
+- graceful disconnect.
+
+Transport не знает команд DDS-240. Он передает и принимает raw CAN frames.
+
+### 4.7. Frame Codec and Transaction Manager
+
+После Adapter Workbench добавляется executor transaction layer:
+
+- открывать transaction по `dst_node + command_code`;
+- ждать `ACK`;
+- связывать `DATA` с активной transaction;
+- закрывать transaction по `DONE` или `NACK`;
+- фиксировать `ACK timeout`, `DONE timeout`, `late DATA`, `unexpected frame`;
+- не принимать `DATA` после `DONE/NACK`.
+
+Ключевое правило: `DATA` не содержит обязательного универсального command code.
+Связь с командой идет через активный transaction context.
+
+### 4.8. Service Client
+
+Ответственность:
+
+- `F001 GET_DEVICE_INFO`;
+- `F004 GET_UID`;
+- `F007 GET_STATUS`;
+- protected actions `F002/F003/F005/F006`;
+- later: read-only `F020/F021` diagnostics;
+- uniform result model для UI и smoke-test runner.
+
+Service Client не знает про layout конкретного UI и использует Transaction
+Manager API.
+
+### 4.9. Inventory Model
+
+Ответственность:
+
+- хранить обнаруженные узлы;
+- связывать UID с ожидаемой ролью;
+- отличать NodeID mismatch от чужой платы;
+- хранить last status snapshot и deltas;
+- отдавать данные UI и отчетам.
+
+### 4.10. Device Plugins
+
+Плагины используют общий Service Client и Transaction Manager. Они не имеют
+собственного CAN lifecycle.
+
+Первый plugin target:
+
+```text
+Thermo:
+F101 SCAN_1WIRE
+F102 GET_PHYS_ID
+F103 SET_CHANNEL_MAP
+F104 GET_CHANNEL_MAP
+F105 SET_CH_MAP_P2
+```
+
+## 5. Режимы подключения
+
+### 5.1. Bench Conductor Emulator
+
+Studio подключена напрямую к isolated executor bus и эмулирует дирижера через
+CAN-адаптер:
+
+```text
+Service Studio -> CAN adapter -> executor CAN bus -> Executors
+```
+
+Принятое правило текущего этапа: Studio использует `src=0x10` как
+Conductor-compatible source только в bench/silent режиме. CAN-адаптер не
+является дирижером сам по себе; он только физический transport, через который
+Studio отправляет команды.
+
+Этот режим допустим, если реальный H723 Conductor отсутствует, отключен от
+executor-шины или переведен в согласованный silent/service-suspended state.
+Если реальный Conductor активен, этот режим не используется.
+
+### 5.2. Analyzer Through Conductor
+
+Studio работает с собранным анализатором через Conductor-owned service path.
+
+В этом режиме:
+
+- H723 остается owner safety/recovery;
+- Studio не шлет опасные executor commands напрямую;
+- service operations должны быть согласованы с Conductor state;
+- результаты executor transaction не транслируются пользователю без policy.
+
+Для собранной системы активный верхний путь будет вводиться отдельным слоем:
+
+```text
+Service Studio Host Emulator -> USB -> real H723 Conductor -> CAN -> Executors
+```
+
+CAN-адаптер в этой структуре работает как passive monitor/statistics collector:
+
+```text
+Studio Host Emulator -> USB -> Conductor -> CAN -> Executors
+                                  |
+CAN adapter listens only <--------+
+```
+
+## 6. Data Model
+
+Минимальная модель узла:
+
+```text
+node_id
+device_type
+firmware_major
+firmware_minor
+channel_count
+uid
+online/offline
+last_seen
+last_status_snapshot
+last_status_delta
+supported_diag_blocks
+```
+
+Минимальная модель transaction:
+
+```text
+command_code
+dst_node
+src_node
+state
+ack_time
+done_time
+data_frames
+error_code
+timeout_kind
+raw_frames
+```
+
+Минимальная модель timeline event:
+
+```text
+timestamp
+session_id
+process
+topology
+source
+event_type
+raw_data
+decoded_fields
+severity
+notes
+```
+
+Минимальная модель statistics interval:
+
+```text
+start_time
+end_time
+rx_frames
+tx_frames
+format_issues
+nack_count
+bus_errors_delta
+error_passive_delta
+bus_off_delta
+active_node_ids
+command_labels
+```
+
+## 7. Reporting
+
+Отчет студии должен включать:
+
+- дату/время;
+- рабочий процесс: Monitoring, Diagnostics или Configuration;
+- роль/топологию подключения: CAN Passive Monitor, Bench Conductor Emulator
+  или Analyzer Through Conductor;
+- adapter/backend/bitrate;
+- session timeline summary;
+- список обнаруженных узлов;
+- UID и firmware;
+- smoke-test steps;
+- raw NACK/error codes;
+- `F007` metrics before/after;
+- итог `PASS/FAIL/BLOCKED`;
+- open notes инженера.
+
+## 8. Правила развития
+
+- Сначала обновляется низкий протокольный слой, потом UI.
+- Новые константы не дублируются вручную без сверки с global config.
+- Domain plugin не получает прямой доступ к `transport.send()`.
+- UI не получает прямой доступ к shell, privileged runner или `python-can`.
+- Привилегированные операции должны проходить только через allowlisted helper.
+- Studio никогда не запрашивает, не читает и не хранит пароль.
+- Любое изменение semantics `ACK/DATA/DONE/NACK` обсуждается как изменение
+  экосистемы, а не локальная правка Studio.
+- Roadmap diagnostics `F020/F021` добавляются как read-only layer после
+  `F001/F004/F007` baseline.
