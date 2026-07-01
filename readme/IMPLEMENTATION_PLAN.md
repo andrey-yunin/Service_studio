@@ -1,6 +1,6 @@
 # Service Studio Implementation Plan
 
-Дата baseline: 2026-06-30
+Дата baseline: 2026-07-01
 
 ## 1. Цель ближайшего этапа
 
@@ -36,6 +36,9 @@ Future Host Emulator
 - Не использовать старые `DeviceType=0x40/0x20`.
 - Не отправлять executor-level frames с `DLC != 8`.
 - Не принимать `DATA` после `DONE/NACK`.
+- Не подставлять inventory/status из локальных предположений: `NodeID`,
+  `DeviceType`, firmware и статус участника должны приходить из protocol
+  response или оставаться placeholder.
 - Не смешивать direct bench mode и analyzer mode в одном скрытом path.
 - Не использовать `F020/F021` как обязательный baseline до реализации на
   executor-платах.
@@ -99,7 +102,8 @@ Session Timeline -> Live Tables / Statistics / Graphs / Reports
   inventory. Это не address sweep.
 - Диагностика конкретных участников находится во вкладках участников:
   `Thermo`, `Step Motors`, `Fluidics`, `Photometer`.
-- Вкладки участников получают online-индикатор после ответа на `System Scan`.
+- Вкладки участников получают scan-индикатор после ответа на `System Scan`;
+  identity поля должны обновляться только из protocol response.
 
 ## 4. Phase 1A: CAN Adapter Workbench
 
@@ -121,8 +125,8 @@ Scope:
 - визуальная подсветка `TX` и `format issue`;
 - фильтры live-таблицы;
 - `Pause`/`Autoscroll`;
-- copy selected row;
-- сохранение markdown/JSON лога с session header.
+- standard `Ctrl+C` copy for selected cells/rows;
+- session log, append-only auto-file history and manual markdown/JSON export.
 
 Терминальные операции, которые Studio должна закрыть:
 
@@ -266,18 +270,24 @@ class PrivilegedCommandRunner:
 - [x] UI supports `RX`, `TX`, `Extended only`, `Format issue`, `Command only`
   filters.
 - [x] UI supports `Pause` and `Autoscroll`.
-- [x] UI can copy selected row.
+- [x] UI can copy selected cells/rows through standard `Ctrl+C`.
 - [x] UI can save markdown bus log with session header.
 - [x] UI can save JSON bus log.
+- [x] UI starts a Studio session log on startup.
+- [x] `Auto File Log` is enabled by default and appends to
+  `can_bus_log_auto.md`.
+- [x] `Clear View` clears only the visible table and records a checkpoint.
 - [x] No service command is sent in Phase 1A.
 - [x] Physical verification: `Bring Up Link` through PolicyKit desktop prompt.
 - [x] Physical verification: basic live bus listen and log export.
-- [ ] Physical verification: executor response chain `ACK -> DATA -> DONE`.
+- [x] Physical verification: photometer response chain
+  `ACK -> DATA -> DATA -> DATA -> DONE`.
 
 ### 4.7. Next Lower-Layer Extension
 
-Перед активными service/configuration сценариями желательно оформить общий
-session/report/statistics слой:
+Первый session log уже реализован в `application/bus_log.py` и
+`CanWorkbenchService`. Перед активными service/configuration сценариями нужно
+оформить общий session/report/statistics слой:
 
 - `SessionTimeline` model;
 - event types: raw frame, decoded frame, adapter snapshot, statistics snapshot,
@@ -315,8 +325,8 @@ Acceptance:
 
 ## 5.1. Phase 1C: Conductor Emulator / System Scan
 
-Статус: UI skeleton implemented; code path for real broadcast `F001`
-implemented; physical bench verification pending.
+Статус: UI skeleton implemented; real broadcast `F001` implemented; physical
+bench verification done without executors and with one photometer board.
 
 Цель: создать базу процесса `Service Diagnostics / Debug` через безопасное
 широковещательное обнаружение исполнителей в bench-режиме, где Studio
@@ -330,13 +340,13 @@ Scope:
 - [x] read-only sender label: `Conductor-compatible 0x10`;
 - [x] вкладки участников:
   `Thermo`, `Step Motors`, `Fluidics`, `Photometer`;
-- [x] online-индикаторы участников;
+- [x] scan-индикаторы участников;
 - [x] дублирующая кнопка скана из левой панели убрана;
 - [x] левая панель является только inventory-summary;
 - [x] mock/virtual scan требует явного `Mock mode`;
 - [x] без `Mock mode` scan выполняет реальный broadcast `F001` через
   SocketCAN, если CAN adapter найден и link up;
-- [x] mock/virtual scan обновляет responders table и online-индикаторы только
+- [x] mock/virtual scan обновляет responders table и scan-индикаторы только
   при включенном `Mock mode`;
 - [x] отправка только `F001 GET_DEVICE_INFO` на `dst=0x00`, `src=0x10`;
 - [x] response window, default `1000 ms`;
@@ -347,22 +357,55 @@ Scope:
   показывает понятный status.
 - [x] active broadcast path uses Linux SocketCAN raw socket via stdlib
   `socket.AF_CAN`, not `python-can`.
+- [x] active scan frames are recorded into the Studio session log and auto-file
+  even when passive `Start Listen` is off.
+- [x] F001 DATA decode fills `DeviceType`, firmware major/minor and channels
+  from the payload.
 
 Acceptance:
 
 - [x] Без подключенных плат: `System Scan` отправляет TX broadcast и закрывает
   окно с результатом `no responders`.
-- [ ] С одной платой: найден ровно ее `NodeID/DeviceType`.
+- [x] С одной платой фотометра: найден `NodeID=0x50`,
+  `DeviceType=0x04`, firmware `1.0`, `channels=8`.
 - [ ] С несколькими платами: ответы группируются по `src NodeID`.
 - [ ] `Broadcast dst=0x00` не создает обычную active transaction.
-- [ ] Online-индикатор соответствующей вкладки становится зеленым.
+- [x] Scan-индикатор соответствующей вкладки становится зеленым при
+  распознанном `DeviceType`.
 - [ ] Protected/config commands недоступны в `System Scan`.
 - [ ] Если реальный H723 Conductor активен на executor-шине, этот режим не
   используется; CAN adapter остается passive listener/statistics collector.
 
+### 5.2. Immediate Cleanup Before Phase 2
+
+Цель: закрыть правило, что Studio не должна угадывать inventory/status.
+
+Tasks:
+
+- [ ] Убрать fallback выбора participant tab по `NodeID`, если `DeviceType` не
+  декодирован из ответа.
+- [ ] Для неизвестной платы оставлять запись в responders table без назначения
+  доменной вкладки.
+- [ ] Унифицировать placeholder для неизвестных `NodeID`, `DeviceType`,
+  firmware/status полей.
+- [ ] Проверить, что participant tabs не показывают hardcoded status/identity.
+
+Acceptance:
+
+- [ ] Если F001 вернул только ACK без DATA, вкладки участников не получают
+  доменное назначение по одному `src NodeID`.
+- [ ] Если DATA содержит неизвестный `DeviceType`, запись остается в
+  responders table и не привязывается к Thermo/Fluidics/Photometer/etc.
+- [ ] Если DATA содержит известный `DeviceType`, вкладка обновляется из
+  response payload.
+
 ## 6. Phase 2: Transaction Engine
 
 Цель: корректная модель `ACK -> DATA... -> DONE/NACK`.
+
+Текущий F001 scan уже подтвердил реальную цепочку фотометра. Следующий шаг -
+не добавлять отдельные UI-path для каждой команды, а вынести exchange в общий
+transaction manager/service client.
 
 Tasks:
 
@@ -375,6 +418,8 @@ Tasks:
 - [ ] DATA after DONE/NACK is logged as late/stale.
 - [ ] ACK timeout and DONE timeout are distinct results.
 - [ ] Frame log attaches raw frames to transaction result.
+- [ ] Current `System Scan` uses transaction/service layer instead of local
+  one-off frame grouping.
 
 Acceptance:
 
@@ -387,6 +432,10 @@ Acceptance:
 ## 7. Phase 3: Service Client and Discovery
 
 Цель: service baseline без доменных UI assumptions.
+
+Стартовая точка: текущий scan path уже умеет декодировать F001 DATA
+фотометра (`DeviceType=0x04`, firmware `1.0`, `channels=8`), но это еще не
+общий service client.
 
 Tasks:
 

@@ -1,6 +1,6 @@
 # Service Studio Work Report
 
-Дата: 2026-06-30
+Дата: 2026-06-30, обновлено 2026-07-01
 
 ## 1. Выполнено
 
@@ -109,8 +109,13 @@ monitor является источником событий, statistics/graphs/
 - фильтры: `RX`, `TX`, `Extended only`, `Format issue`, `Command only`;
 - `Pause` останавливает дорисовку таблицы без потери кадров в log storage;
 - `Autoscroll` управляет прокруткой live-таблицы;
-- `Copy Row` копирует выбранную строку для отчета/переписки;
-- `Save Log` сохраняет markdown с session header или JSON.
+- стандартное `Ctrl+C` копирует выделенные ячейки/строки как TSV;
+- `Auto File Log` включен по умолчанию и дописывает историю в
+  `can_bus_log_auto.md`;
+- `Save Log` сохраняет markdown с session header или JSON, но неактивен при
+  включенном `Auto File Log`;
+- `Clear View` очищает только таблицу и двигает view marker, не удаляя события
+  текущей сессии.
 
 Остаются устаревшими:
 
@@ -163,11 +168,13 @@ QT_QPA_PLATFORM=offscreen ... TX/style/filter/pause/copy/export smoke check
 
 Пользователь отдельно подтвердил физический запуск команды адаптера из GUI и
 сохранение CAN log. Также подтверждены live listen без подключенных executor
-устройств, structured decode `TX COMMAND`, `Copy Row` и `Pause View`: при
+устройств, structured decode `TX COMMAND`, стандартное копирование выделения
+и `Pause View`: при
 включенной паузе кадры накапливаются, а после снятия паузы отображаются в
 таблице.
 
-Получение executor sequence `ACK -> DATA -> DONE` пока не подтверждалось.
+Получение executor sequence подтверждено на плате фотометра:
+`ACK -> DATA -> DATA -> DATA -> DONE`.
 
 Принято UI-решение для следующего процесса:
 
@@ -184,8 +191,8 @@ QT_QPA_PLATFORM=offscreen ... TX/style/filter/pause/copy/export smoke check
   `src NodeID`;
 - диагностика конкретных исполнителей остается во вкладках участников:
   `Thermo`, `Step Motors`, `Fluidics`, `Photometer`;
-- вкладка участника получает зеленый online-индикатор, если исполнитель найден
-  через `System Scan`.
+- вкладка участника получает scan-индикатор `seen`, если исполнитель найден
+  через `System Scan` и его можно сопоставить с доменной вкладкой.
 
 Реализован UI-каркас этого решения:
 
@@ -194,14 +201,14 @@ QT_QPA_PLATFORM=offscreen ... TX/style/filter/pause/copy/export smoke check
 - добавлена кнопка `System Scan`;
 - добавлены вкладки участников:
   `Thermo`, `Step Motors`, `Fluidics`, `Photometer`;
-- у вкладок участников добавлены online-индикаторы;
+- у вкладок участников добавлены scan-индикаторы;
 - `Base Info` и старый `Thermo Control` убраны из основной вкладочной зоны;
 - дублирующая кнопка скана из левой панели убрана;
 - левая панель является только inventory-summary;
 - mock/virtual scan доступен только через явный `Mock mode`;
 - без `Mock mode` нажатие `System Scan` выполняет реальный broadcast `F001`
   через SocketCAN, если adapter найден и link up;
-- mock/virtual scan обновляет responders table и online-индикаторы всех четырех
+- mock/virtual scan обновляет responders table и scan-индикаторы всех четырех
   участников только при включенном `Mock mode`.
 
 Реализован code path реального broadcast:
@@ -260,10 +267,9 @@ Src=0x10
 Dst=0x00
 ```
 
-Открыто следующим физическим шагом: проверить `System Scan` на работающем
-executor. Ожидаемо: ответ должен сгруппироваться по фактическому `src NodeID`,
-появиться в responders table, а соответствующая вкладка участника должна
-получить online-индикатор.
+Следующий физический шаг выполнен на плате фотометра. Подтвержден один
+responder с `src NodeID=0x50`, `DeviceType=0x04 Photometer`, firmware `1.0`,
+`channels=8`, terminal status `DONE`.
 
 Дополнительно принято для будущей полной системы: активный верхний слой будет
 `Host Emulator -> USB -> real H723 Conductor -> CAN -> Executors`, а
@@ -301,5 +307,52 @@ service layer.
 - `Default settings` показывает baseline DDS-240 adapter profile:
   `can0`, `1000000`, `restart-ms=100`, `loopback=off`.
 
-Следующий шаг: тест `System Scan` с работающим executor, затем разбор
-ACK/DATA/DONE и выравнивание transaction layer под реальные ответы платы.
+Следующий шаг: закрыть оставшийся inventory gap без fallback по `NodeID`, затем
+вынести разбор ACK/DATA/DONE в общий transaction layer под реальные ответы
+платы.
+
+## 8. Обновление 2026-07-01
+
+Принята и реализована модель session logging:
+
+- сессия log начинается при запуске Studio;
+- `Auto File Log` включен по умолчанию и пишет append-only файл
+  `can_bus_log_auto.md`;
+- при включенном `Auto File Log` ручная кнопка `Save Log` неактивна;
+- `Clear View` очищает только таблицу, двигает marker отображения и пишет
+  checkpoint в auto-log;
+- active `System Scan` пишет TX/RX в session log и auto-file даже без
+  включенного passive `Start Listen`;
+- при включении `Start Listen` CAN Workbench подтягивает видимые записи текущей
+  сессии после последнего `Clear View`.
+
+Физически подтвержден F001 scan с фотометром:
+
+```text
+TX F001 SRV_GET_DEVICE_INFO broadcast src=0x10 dst=0x00
+RX ACK  src=0x50 dst=0x10 cmd=0xF001
+RX DATA src=0x50 data=02 00 04 01 00 08 0C 22
+RX DATA src=0x50 data=02 01 07 14 52 16 30 30
+RX DATA src=0x50 data=02 82 30 30 30 32 00 00
+RX DONE src=0x50 dst=0x10 cmd=0xF001
+```
+
+Текущий decode:
+
+```text
+NodeID=0x50
+DeviceType=0x04 Photometer
+Firmware=1.0
+Channels=8
+Status=DONE
+```
+
+Оставшийся ближайший техдолг перед расширением команд:
+
+- убрать fallback выбора вкладки участника по `NodeID`, если `DeviceType` не
+  пришел из ответа;
+- унифицировать placeholder для неизвестных identity/status полей;
+- оставить нераспознанные платы только в responders table до появления
+  надежного `DeviceType`;
+- после этого перейти к общему transaction/service layer для `F001`, `F004`,
+  `F007` и будущего batch command runner.

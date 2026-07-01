@@ -5,6 +5,7 @@ from PySide6.QtWidgets import QApplication
 from qasync import QEventLoop
 
 from application.conductor_emulator_service import ConductorEmulatorService
+from domain.adapter_models import AdapterCanState
 from core.transport import CanTransport
 from core.transaction import TransactionManager
 from core.discovery import DiscoveryManager
@@ -89,17 +90,12 @@ class AppController:
 
         config = self.window.can_workbench_view.service.config
         snapshot = self.window.can_workbench_view.service.get_adapter_snapshot()
-        if not snapshot.state.exists:
+        readiness_error = self._scan_readiness_error(snapshot, config)
+        if readiness_error:
             self.discovery.discovered_nodes.clear()
             self._apply_scan_nodes({})
-            self.window.conductor_emulator_view.set_status(f"adapter {config.interface} not found")
-            self.window.statusBar().showMessage(f"System Scan failed: adapter {config.interface} not found.")
-            return
-        if not snapshot.state.is_up:
-            self.discovery.discovered_nodes.clear()
-            self._apply_scan_nodes({})
-            self.window.conductor_emulator_view.set_status(f"adapter {config.interface} link is down")
-            self.window.statusBar().showMessage(f"System Scan failed: bring up {config.interface} first.")
+            self.window.conductor_emulator_view.set_status(readiness_error)
+            self.window.statusBar().showMessage(f"System Scan failed: {readiness_error}")
             return
 
         window_ms = self.window.conductor_emulator_view.response_window_ms()
@@ -113,10 +109,10 @@ class AppController:
         )
 
         result = await self.conductor_emulator.system_scan(config, window_ms)
-        monitor_running = self.window.can_workbench_view.service.monitor.is_running
-        if not monitor_running:
-            for raw in result.frames:
-                self.window.can_workbench_view.service.record_frame(raw)
+        logged_entries = self._record_active_command_frames(result.frames)
+        if logged_entries:
+            self.window.can_workbench_view.refresh_session_status()
+            self.window.can_workbench_view.append_auto_file_entries(logged_entries)
 
         if not result.ok:
             self.discovery.discovered_nodes.clear()
@@ -132,9 +128,41 @@ class AppController:
 
         count = len(result.responders)
         status = "no responders" if count == 0 else f"real scan complete, {count} responder(s)"
+        if logged_entries:
+            status = f"{status}; logged {len(logged_entries)} frame(s)"
         self.window.conductor_emulator_view.set_status(status)
         self.window.statusBar().showMessage(f"System Scan complete: {count} responder(s).")
         logging.info("System scan complete: %d responder(s).", count)
+
+    def _record_active_command_frames(self, frames):
+        if self.window.can_workbench_view.service.monitor.is_running:
+            return ()
+
+        entries = []
+        for raw in frames:
+            entries.append(
+                self.window.can_workbench_view.service.record_frame(
+                    raw,
+                    notify_listeners=False,
+                    visible_in_live=True,
+                )
+            )
+        return tuple(entries)
+
+    def _scan_readiness_error(self, snapshot, config):
+        state = snapshot.state
+        if not state.exists:
+            return f"adapter {config.interface} not found"
+        if not state.is_up:
+            return f"adapter {config.interface} is not initialized; use Bring Up Link first"
+        if state.can_state == AdapterCanState.BUS_OFF:
+            return f"adapter {config.interface} is BUS-OFF; check wiring and bring link up again"
+        if state.bitrate is not None and state.bitrate != config.bitrate:
+            return (
+                f"adapter {config.interface} bitrate mismatch: "
+                f"{state.bitrate}, expected {config.bitrate}"
+            )
+        return ""
 
     def _apply_scan_nodes(self, nodes: dict[int, dict]):
         self.window.discovery.update_nodes(nodes)

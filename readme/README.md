@@ -1,6 +1,6 @@
 # Service Studio Documentation Index
 
-Дата baseline: 2026-06-30
+Дата baseline: 2026-07-01
 
 ## Current Docs
 
@@ -33,6 +33,7 @@ Service Studio - инженерный инструмент DDS-240.
 - CAN Adapter Workbench;
 - CAN protocol workbench;
 - service discovery/inventory;
+- session CAN log with append-only auto-file history;
 - `F001/F004/F007` health baseline;
 - smoke-test runner;
 - доменные плагины поверх общего transaction engine;
@@ -41,6 +42,8 @@ Service Studio - инженерный инструмент DDS-240.
 ## Important Rules
 
 - `NodeID != DeviceType`.
+- Inventory/status fields are protocol-derived; unknown fields stay
+  placeholders, not local guesses.
 - Executor bus uses Extended ID and strict `DLC=8`.
 - `DONE` closes a transaction.
 - `F007` is current mandatory health baseline.

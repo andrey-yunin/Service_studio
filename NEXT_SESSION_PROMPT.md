@@ -1,6 +1,6 @@
 # Next Session Prompt: Service Studio DDS-240
 
-Дата контрольной точки: 2026-06-30
+Дата контрольной точки: 2026-07-01
 
 ## Правила Работы
 
@@ -12,6 +12,11 @@
   результаты команд и статусы, пришедшие из ответов исполнителей.
 - Не называть отсутствие ответа статусом системы. Для результата скана
   используется нейтральная строка `Last scan: ...`.
+- Все поля инвентаризации и статусы во вкладках участников должны приходить
+  из protocol response. Если поле не пришло или не распознано, показывать
+  placeholder, а не подставлять адрес/тип из локального предположения.
+- Session log начинается при запуске Studio. `Clear View` очищает только
+  отображение и ставит checkpoint, но не удаляет историю текущей сессии.
 
 ## Где Работать
 
@@ -89,8 +94,14 @@ Photometer
 - `Setup preview` и `Default settings`;
 - adapter state/statistics/error counters;
 - `Start Listen` / `Stop` passive monitor через `python-can`;
+- session log создается при старте Studio;
+- `Auto File Log` включен по умолчанию и пишет append-only
+  `can_bus_log_auto.md`;
+- при включенном `Auto File Log` кнопка `Save Log` неактивна;
+- `Clear View` двигает marker отображения и пишет checkpoint в auto-log;
 - structured DDS-240 decode;
-- filters, `Pause View`, `Autoscroll`, `Copy Row`, markdown/JSON export.
+- filters, `Pause View`, `Autoscroll`, стандартное копирование выделения
+  через `Ctrl+C`, markdown/JSON export для ручного сохранения.
 
 `Conductor Emulator`:
 
@@ -102,15 +113,22 @@ Photometer
   `dst=0x00`, `src=0x10`, `DLC=8`;
 - верхняя строка называется `Last scan`, это не статус системы;
 - responders table показывает фактические ответы исполнителей.
+- real scan требует готового CAN adapter: interface exists, link up, не
+  BUS-OFF, bitrate совпадает если читается из SocketCAN.
+- TX/RX активного scan пишутся в session log и auto-file даже если
+  `Start Listen` выключен. При последующем `Start Listen` таблица подтягивает
+  видимые записи текущей сессии после последнего `Clear View`.
+- вкладки участников показывают `Scan: seen/not seen`; `NodeID`,
+  `DeviceType`, `Firmware` должны появляться только из ответа scan.
 
 ## Подтверждено Пользователем
 
 Adapter setup/listen:
 
 - `Bring Up Link` выполняется через GUI;
-- CAN log сохраняется;
+- CAN log сохраняется, `Auto File Log` включается при старте Studio;
 - `Pause View` не теряет кадры: при снятии паузы накопленные кадры появляются;
-- `Copy Row` работает;
+- стандартное копирование выделения в таблице работает через `Ctrl+C`;
 - bus statistics без подключенных устройств показывают нули.
 
 Real `System Scan` без подключенных исполнителей:
@@ -135,20 +153,68 @@ Data=01 F0 00 00 00 00 00 00
 - active broadcast переведен на Linux raw socket `socket.AF_CAN`;
 - `python-can` оставлен только для passive `Start Listen`;
 - дублирование TX при включенном `Start Listen`;
-- теперь при active monitor scan не пишет кадры вручную в bus log.
+- теперь при passive monitor scan не дублирует TX в bus log;
+- активный scan без `Start Listen` пишет TX/RX в session log и auto-file;
+- `Start Listen` подтягивает текущую видимую историю сессии в таблицу;
+- `Auto File Log` стал append-only историей запусков, а не файлом только
+  текущего запуска.
+
+Real `System Scan` с подключенной платой фотометра подтвержден пользователем.
+
+Фактическая последовательность:
+
+```text
+TX F001 SRV_GET_DEVICE_INFO broadcast src=0x10 dst=0x00
+RX ACK  src=0x50 dst=0x10 cmd=0xF001
+RX DATA src=0x50 data=02 00 04 01 00 08 0C 22
+RX DATA src=0x50 data=02 01 07 14 52 16 30 30
+RX DATA src=0x50 data=02 82 30 30 30 32 00 00
+RX DONE src=0x50 dst=0x10 cmd=0xF001
+```
+
+Текущая расшифровка F001:
+
+```text
+NodeID:     0x50
+DeviceType: 0x04 Photometer
+Firmware:   1.0
+Channels:   8
+Status:     DONE
+```
 
 ## Следующая Практическая Задача
 
-Тестировать `System Scan` с работающим executor.
+Сначала закрыть оставшийся inventory gap, затем переходить к transaction layer.
 
-Стартовый сценарий:
+Ближайший cleanup перед расширением команд:
+
+- убрать fallback выбора вкладки участника по `NodeID`, если `DeviceType` не
+  пришел из ответа;
+- унифицировать placeholder для нераспознанных identity-полей;
+- оставить нераспознанную плату в responders table, не назначая ее доменной
+  вкладке без `DeviceType`;
+- проверить, что во вкладках участников нет hardcoded status/identity.
+
+Дальше основной технический слой:
+
+- вынести текущий scan exchange в общий transaction/service layer;
+- formalize lifecycle `ACK -> DATA... -> DONE/NACK`;
+- добавить service client для `F001 GET_DEVICE_INFO`, `F004 GET_UID`,
+  `F007 GET_STATUS`;
+- после этого проектировать batch command session runner: выбранные команды
+  выполняются в одной сессии, все кадры и результаты уходят в session log.
+
+Базовый сценарий проверки после cleanup:
 
 ```text
 1. Подключить одну executor-плату к isolated executor CAN bus.
 2. CAN Workbench -> Bring Up Link.
-3. CAN Workbench -> Start Listen.
+3. Auto File Log остается включенным.
 4. Conductor Emulator -> Mock mode OFF.
 5. Conductor Emulator -> System Scan.
+6. CAN Workbench -> Start Listen.
+7. Проверить, что таблица подтянула текущую историю после последнего
+   `Clear View`, а файл auto-log содержит session marker и exchange.
 ```
 
 Ожидаемо:
@@ -158,24 +224,21 @@ Data=01 F0 00 00 00 00 00 00
 - executor отвечает ACK/DATA/DONE или NACK;
 - ответы группируются по фактическому `src NodeID`;
 - responders table заполняется;
-- соответствующая вкладка участника получает online-индикатор;
+- соответствующая вкладка участника обновляется только если из ответа получен
+  распознанный `DeviceType`;
 - `Last scan` показывает количество responders, не оценивая состояние системы.
-
-Если ответ пришел, следующий шаг обсуждать до кода:
-
-- как именно executor кодирует `GET_DEVICE_INFO` DATA;
-- какие поля можно надежно расшифровать сейчас;
-- что переносить в transaction layer;
-- когда добавлять `F004 GET_UID` и `F007 GET_STATUS`.
 
 ## Hard Rules
 
 - `dds240_global_config.h` - источник истины для CAN constants.
 - Не считать `NodeID` равным `DeviceType`.
+- Не выбирать доменную вкладку по `NodeID`, если `DeviceType` не декодирован.
 - Executor bus: 29-bit Extended ID, strict `DLC=8`, zero padding.
 - Lifecycle: `ACK -> DATA... -> DONE` или `ACK -> NACK`.
 - `DONE` терминальный; `DATA` после `DONE/NACK` stale.
 - `F020/F021` только roadmap/read-only, не baseline.
+- Status/identity в Studio не хардкодятся: только protocol response или
+  placeholder.
 - Bench Conductor Emulator допустим только если реальный H723 Conductor
   отсутствует, отключен или silent/service-suspended.
 - Если H723 активен на executor-шине, CAN adapter работает как passive monitor.
@@ -194,5 +257,5 @@ git status --short --untracked-files=all
 
 ## Коммит
 
-Пользователь отдельно попросит подготовить текст коммита после завтрашнего
-теста с работающим исполнителем. До этого коммит не готовить без запроса.
+Текст коммита уже подготовлен по запросу пользователя, но коммит не выполнять
+без отдельной команды пользователя.

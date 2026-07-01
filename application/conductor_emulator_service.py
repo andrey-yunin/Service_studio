@@ -129,7 +129,7 @@ def parse_system_scan_responders(frames: tuple[RawCanFrame, ...]) -> dict[int, d
                 responders.get(fields.src),
                 fields.src,
                 payload=bytes(buffers[fields.src]),
-                status="Online",
+                status="DATA",
                 timestamp=raw.timestamp,
             )
             continue
@@ -142,7 +142,7 @@ def parse_system_scan_responders(frames: tuple[RawCanFrame, ...]) -> dict[int, d
                 responders.get(fields.src),
                 fields.src,
                 payload=bytes(buffers.get(fields.src, b"")),
-                status="Online",
+                status="DONE",
                 timestamp=raw.timestamp,
             )
 
@@ -153,7 +153,7 @@ def _merge_responder(
     existing: dict | None,
     node_id: int,
     payload: bytes | None = None,
-    status: str = "Online",
+    status: str = "DONE",
     timestamp: float = 0.0,
 ) -> dict:
     info = dict(existing or {})
@@ -175,8 +175,7 @@ def _decode_device_info(node_id: int, payload: bytes) -> dict:
     type_id = payload[0] if len(payload) >= 1 else None
     fw_version = NOT_DECODED
     if len(payload) >= 3:
-        fw_raw = struct.unpack_from("<H", payload, 1)[0]
-        fw_version = f"{fw_raw >> 8}.{fw_raw & 0xFF}"
+        fw_version = f"{payload[1]}.{payload[2]}"
 
     channels = payload[3] if len(payload) >= 4 else CHANNELS_BY_DEVICE_TYPE.get(type_id, NOT_DECODED)
     return {

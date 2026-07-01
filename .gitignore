@@ -15,3 +15,4 @@ dist/
 .pytest_cache/
 *.log
 can_bus_log.*
+can_bus_log_auto.*

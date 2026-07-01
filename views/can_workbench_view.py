@@ -4,7 +4,7 @@ import asyncio
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QAbstractItemView,
@@ -37,18 +37,50 @@ from infrastructure.privileged_runner import PrivilegedCommandRunner
 FRAME_TABLE_HEADERS = BUS_LOG_HEADERS
 
 
+class CopyableTableWidget(QTableWidget):
+    def __init__(self, rows: int, columns: int):
+        super().__init__(rows, columns)
+        shortcut = QShortcut(QKeySequence.Copy, self)
+        shortcut.activated.connect(self.copy_selection)
+
+    def copy_selection(self):
+        selected = self.selectedIndexes()
+        if not selected:
+            return
+
+        selected_cells = {(index.row(), index.column()) for index in selected}
+        rows = sorted({index.row() for index in selected})
+        columns = sorted({index.column() for index in selected})
+        lines = []
+        for row in rows:
+            values = []
+            for column in columns:
+                if (row, column) not in selected_cells:
+                    values.append("")
+                    continue
+                item = self.item(row, column)
+                values.append(item.text() if item is not None else "")
+            lines.append("\t".join(values))
+        QApplication.clipboard().setText("\n".join(lines))
+
+
 class CanWorkbenchView(QWidget):
     def __init__(self):
         super().__init__()
         helper_path = Path(__file__).resolve().parents[1] / "scripts" / "init_can.sh"
+        self.auto_log_path = Path(__file__).resolve().parents[1] / "can_bus_log_auto.md"
         self.service = CanWorkbenchService(
             AdapterConfig(),
             privileged_runner=PrivilegedCommandRunner(helper_path),
         )
         self.service.add_frame_listener(self._append_frame)
+        self._session_history_available = False
+        self._auto_file_session_started = False
 
         self._build_ui()
         self._refresh_setup_preview()
+        self._refresh_session_label()
+        self._handle_auto_file_log_toggled(self.auto_file_log_check.isChecked())
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
@@ -159,12 +191,13 @@ class CanWorkbenchView(QWidget):
         self.stop_btn = QPushButton("Stop")
         self.stop_btn.clicked.connect(self.stop_monitoring)
         self.stop_btn.setEnabled(False)
-        self.clear_btn = QPushButton("Clear")
+        self.clear_btn = QPushButton("Clear View")
         self.clear_btn.clicked.connect(self.clear_log)
-        self.copy_btn = QPushButton("Copy Row")
-        self.copy_btn.clicked.connect(self.copy_selected_row)
         self.save_btn = QPushButton("Save Log")
         self.save_btn.clicked.connect(self.save_log)
+        self.auto_file_log_check = QCheckBox("Auto File Log")
+        self.auto_file_log_check.setChecked(True)
+        self.auto_file_log_check.toggled.connect(self._handle_auto_file_log_toggled)
         self.pause_check = QCheckBox("Pause View")
         self.pause_check.toggled.connect(self._handle_pause_toggled)
         self.autoscroll_check = QCheckBox("Autoscroll")
@@ -173,8 +206,8 @@ class CanWorkbenchView(QWidget):
         button_row.addWidget(self.start_btn)
         button_row.addWidget(self.stop_btn)
         button_row.addWidget(self.clear_btn)
-        button_row.addWidget(self.copy_btn)
         button_row.addWidget(self.save_btn)
+        button_row.addWidget(self.auto_file_log_check)
         button_row.addWidget(self.pause_check)
         button_row.addWidget(self.autoscroll_check)
         button_row.addStretch()
@@ -202,8 +235,11 @@ class CanWorkbenchView(QWidget):
 
         self.capture_state_label = QLabel("Capture: stopped")
         layout.addWidget(self.capture_state_label)
+        self.session_state_label = QLabel("Session: not started")
+        self.session_state_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(self.session_state_label)
 
-        self.frame_table = QTableWidget(0, len(FRAME_TABLE_HEADERS))
+        self.frame_table = CopyableTableWidget(0, len(FRAME_TABLE_HEADERS))
         self.frame_table.setHorizontalHeaderLabels(FRAME_TABLE_HEADERS)
         for column in range(len(FRAME_TABLE_HEADERS) - 1):
             self.frame_table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeToContents)
@@ -233,6 +269,16 @@ class CanWorkbenchView(QWidget):
 
     def apply_current_config(self, show_error: bool = True) -> bool:
         return self._apply_config_from_inputs(show_error=show_error)
+
+    def auto_file_logging_enabled(self) -> bool:
+        return self.auto_file_log_check.isChecked()
+
+    def refresh_session_status(self):
+        self._refresh_session_label()
+
+    def append_auto_file_entries(self, entries: tuple[BusLogEntry, ...]):
+        for entry in entries:
+            self._append_auto_file_frame_if_enabled(entry)
 
     def _refresh_setup_preview(self):
         lines = [
@@ -298,6 +344,7 @@ class CanWorkbenchView(QWidget):
                     f"{result.display_command}\n\n{result.stderr or result.stdout}",
                 )
             self.refresh_adapter()
+            self._refresh_session_label()
         finally:
             self.bring_up_btn.setEnabled(True)
             self.down_link_btn.setEnabled(True)
@@ -321,6 +368,7 @@ class CanWorkbenchView(QWidget):
                     f"{result.display_command}\n\n{result.stderr or result.stdout}",
                 )
             self.refresh_adapter()
+            self._refresh_session_label()
         finally:
             self.bring_up_btn.setEnabled(True)
             self.down_link_btn.setEnabled(True)
@@ -344,6 +392,9 @@ class CanWorkbenchView(QWidget):
     async def _start_monitoring_task(self):
         try:
             await self.service.start_monitoring()
+            self._session_history_available = True
+            self._refresh_session_label()
+            self._refresh_frame_table()
             self.stop_btn.setEnabled(True)
             self.capture_state_label.setText(f"Capture: listening on {self.service.config.interface}")
         except Exception as exc:
@@ -361,8 +412,11 @@ class CanWorkbenchView(QWidget):
         self.capture_state_label.setText("Capture: stopped")
 
     def clear_log(self):
-        self.service.clear_bus_log()
+        self.service.clear_view()
+        self._session_history_available = self.service.monitor.is_running
         self.frame_table.setRowCount(0)
+        self._refresh_session_label()
+        self._append_auto_file_checkpoint_if_enabled("clear view")
 
     def save_log(self):
         path, selected_filter = QFileDialog.getSaveFileName(
@@ -386,18 +440,13 @@ class CanWorkbenchView(QWidget):
             target = target.with_suffix(".md")
         self.service.export_log_markdown(target)
 
-    def copy_selected_row(self):
-        row = self.frame_table.currentRow()
-        if row < 0:
-            return
-
-        parts = []
-        for column, header in enumerate(FRAME_TABLE_HEADERS):
-            item = self.frame_table.item(row, column)
-            parts.append(f"{header}={item.text() if item else ''}")
-        QApplication.clipboard().setText("; ".join(parts))
-
     def _append_frame(self, entry: BusLogEntry):
+        if self.service.monitor.is_running:
+            self._session_history_available = True
+        self._refresh_session_label()
+        self._append_auto_file_frame_if_enabled(entry)
+        if not entry.visible_in_live:
+            return
         if self.pause_check.isChecked() or not self._entry_matches_filters(entry):
             return
 
@@ -414,10 +463,17 @@ class CanWorkbenchView(QWidget):
         else:
             self.capture_state_label.setText("Capture: stopped")
 
+    def _handle_auto_file_log_toggled(self, enabled: bool):
+        self.save_btn.setEnabled(not enabled)
+        if enabled:
+            self._append_auto_file_session_if_needed()
+
     def _refresh_frame_table(self):
         self.frame_table.setRowCount(0)
-        for entry in self.service.bus_log.entries:
-            if self._entry_matches_filters(entry):
+        if not self._session_history_available:
+            return
+        for entry in self.service.visible_session_entries():
+            if entry.visible_in_live and self._entry_matches_filters(entry):
                 self._insert_frame_entry(entry)
 
     def _insert_frame_entry(self, entry: BusLogEntry):
@@ -482,3 +538,38 @@ class CanWorkbenchView(QWidget):
             suffix = f" ({delta_value:+d})" if delta_value is not None else ""
             lines.append(f"{name}: {value}{suffix}")
         return "\n".join(lines)
+
+    def _append_auto_file_session_if_needed(self):
+        if not self.auto_file_log_check.isChecked() or self._auto_file_session_started:
+            return
+        self.service.append_auto_log_session(self.auto_log_path)
+        self._auto_file_session_started = True
+
+    def _append_auto_file_frame_if_enabled(self, entry: BusLogEntry):
+        if not self.auto_file_log_check.isChecked():
+            return
+        self._append_auto_file_session_if_needed()
+        self.service.append_auto_log_frame(self.auto_log_path, entry)
+
+    def _append_auto_file_checkpoint_if_enabled(self, label: str):
+        if not self.auto_file_log_check.isChecked():
+            return
+        self._append_auto_file_session_if_needed()
+        self.service.append_auto_log_checkpoint(self.auto_log_path, label)
+
+    def _refresh_session_label(self):
+        session = self.service.current_session_summary()
+        if not session:
+            self.session_state_label.setText("Session: not started")
+            return
+
+        ended = f", ended {session['ended_at']}" if session.get("ended_at") else ""
+        self.session_state_label.setText(
+            "Session: "
+            f"#{session['session_id']} "
+            f"{session['started_at']} "
+            f"{session['interface']} "
+            f"{session['bitrate']} bit/s, "
+            f"{session['frame_count']} frame(s)"
+            f"{ended}"
+        )

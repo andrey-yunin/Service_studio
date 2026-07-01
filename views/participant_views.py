@@ -27,12 +27,12 @@ class ParticipantView(QWidget):
         identity = QGroupBox("Identity")
         identity_layout = QFormLayout(identity)
         self.online_label = QLabel()
-        identity_layout.addRow("Online", self.online_label)
-        self.node_id_label = QLabel(f"0x{self.default_node_id:02X}")
+        identity_layout.addRow("Scan", self.online_label)
+        self.node_id_label = QLabel("------")
         identity_layout.addRow("NodeID", self.node_id_label)
-        self.device_type_label = QLabel(f"0x{self.device_type:02X}")
+        self.device_type_label = QLabel("------")
         identity_layout.addRow("DeviceType", self.device_type_label)
-        self.fw_label = QLabel("not scanned")
+        self.fw_label = QLabel("------")
         identity_layout.addRow("Firmware", self.fw_label)
         self.channels_label = QLabel(str(len(self.channel_labels)))
         identity_layout.addRow("Channels", self.channels_label)
@@ -51,16 +51,25 @@ class ParticipantView(QWidget):
     def set_online(self, online: bool):
         self.online = online
         color = "#1F8F3A" if online else "#777777"
-        text = "online" if online else "not seen"
+        text = "seen" if online else "not seen"
         self.online_label.setText(f"● {text}")
         self.online_label.setStyleSheet(f"color: {color}; font-weight: bold;")
+        if not online:
+            self.clear_identity()
+
+    def clear_identity(self):
+        self.node_id_label.setText("------")
+        self.device_type_label.setText("------")
+        self.fw_label.setText("------")
+        self.channels_label.setText(str(len(self.channel_labels)))
 
     def update_identity(self, info: dict):
         self.set_online(True)
-        self.node_id_label.setText(f"0x{info.get('addr', self.default_node_id):02X}")
-        self.device_type_label.setText(f"0x{(info.get('type_id') or self.device_type):02X}")
+        addr = info.get("addr")
+        self.node_id_label.setText(f"0x{addr:02X}" if isinstance(addr, int) else "------")
+        type_id = info.get("type_id")
+        self.device_type_label.setText(f"0x{type_id:02X}" if isinstance(type_id, int) else "------")
         self.fw_label.setText(info.get("fw_version", "not decoded"))
-        self.channels_label.setText(str(info.get("channels", len(self.channel_labels))))
 
 
 class ChannelCell(QGroupBox):
