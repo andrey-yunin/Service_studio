@@ -17,7 +17,7 @@ from domain.dds240_decoder import (
     build_can_id,
     parse_can_id,
 )
-from infrastructure.socketcan_broadcast import SocketCanBroadcastPort
+from infrastructure.socketcan_broadcast import SocketCanBroadcastPort, BroadcastExchangeResult
 
 
 CMD_GET_DEVICE_INFO = 0xF001
@@ -33,12 +33,6 @@ ROLE_BY_DEVICE_TYPE = {
     0x04: "Photometer",
 }
 
-CHANNELS_BY_DEVICE_TYPE = {
-    0x01: 8,
-    0x02: 8,
-    0x03: 16,
-    0x04: 8,
-}
 
 
 @dataclass(frozen=True)
@@ -77,6 +71,42 @@ class ConductorEmulatorService:
             )
         except Exception as exc:
             return SystemScanResult(ok=False, error=str(exc))
+
+    async def send_command(
+        self, interface: str, node_id: int, cmd_code: int, channel: int, param: int
+    ) -> BroadcastExchangeResult:
+        try:
+            # Payload: [0-1] CMD (LE), [2] CH, [3-6] PARAM (LE), [7] RSV
+            payload = bytearray(8)
+            payload[0] = cmd_code & 0xFF
+            payload[1] = (cmd_code >> 8) & 0xFF
+            payload[2] = channel
+            payload[3] = param & 0xFF
+            payload[4] = (param >> 8) & 0xFF
+            payload[5] = (param >> 16) & 0xFF
+            payload[6] = (param >> 24) & 0xFF
+            payload[7] = 0x00
+
+            tx_frame = RawCanFrame(
+                arbitration_id=build_can_id(
+                    PRIORITY_HIGH,
+                    MSG_TYPE_COMMAND,
+                    node_id,
+                    ADDR_CONDUCTOR_EMULATOR,
+                ),
+                data=bytes(payload),
+                is_extended_id=True,
+            )
+
+            # Wait 150ms for ACK response from the pump board
+            exchange = await self.broadcast_port.exchange(interface, tx_frame, 150)
+            return BroadcastExchangeResult(
+                ok=exchange.ok,
+                frames=exchange.frames,
+                error=exchange.error,
+            )
+        except Exception as exc:
+            return BroadcastExchangeResult(ok=False, error=str(exc))
 
 
 def parse_system_scan_responders(frames: tuple[RawCanFrame, ...]) -> dict[int, dict]:
@@ -177,7 +207,7 @@ def _decode_device_info(node_id: int, payload: bytes) -> dict:
     if len(payload) >= 3:
         fw_version = f"{payload[1]}.{payload[2]}"
 
-    channels = payload[3] if len(payload) >= 4 else CHANNELS_BY_DEVICE_TYPE.get(type_id, NOT_DECODED)
+    channels = payload[3] if len(payload) >= 4 else NOT_DECODED
     return {
         "addr": node_id,
         "type_id": type_id,

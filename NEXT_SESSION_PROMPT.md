@@ -1,6 +1,6 @@
 # Next Session Prompt: Service Studio DDS-240
 
-Дата контрольной точки: 2026-07-01
+Дата контрольной точки: 2026-07-08
 
 ## Правила Работы
 
@@ -67,12 +67,20 @@ Analyzer Through Conductor
 Service Studio -> Bench Conductor Emulator -> CAN adapter -> Executors
 ```
 
-Будущий слой полной системы:
+И параллельно добавленный Host-интерфейс:
 
 ```text
-Service Studio Host Emulator -> USB -> real H723 Conductor -> CAN -> Executors
-CAN adapter listens only for correlation/statistics
+Service Studio Host Emulator -> USB (binary CM> protocol) -> real H723 Conductor
 ```
+
+### CAN-стек (единый)
+
+```text
+domain.dds240_decoder -> infrastructure.socketcan_broadcast / python_can_monitor
+                     -> application.conductor_emulator_service
+```
+
+Legacy `core/protocol.py`, `core/transport.py`, `simulator/` удалены.
 
 ## Текущий GUI Baseline
 
@@ -81,6 +89,7 @@ CAN adapter listens only for correlation/statistics
 ```text
 CAN Workbench
 Conductor Emulator
+Host Emulator
 Thermo
 Step Motors
 Fluidics
@@ -95,167 +104,90 @@ Photometer
 - adapter state/statistics/error counters;
 - `Start Listen` / `Stop` passive monitor через `python-can`;
 - session log создается при старте Studio;
-- `Auto File Log` включен по умолчанию и пишет append-only
-  `can_bus_log_auto.md`;
-- при включенном `Auto File Log` кнопка `Save Log` неактивна;
+- `Auto File Log` включен по умолчанию и пишет append-only `logs/can_bus_log_auto.md`;
+- при включенном `Auto File Log` кнопка `Save Log` активна (сохраняет снапшот сессии);
 - `Clear View` двигает marker отображения и пишет checkpoint в auto-log;
 - structured DDS-240 decode;
-- filters, `Pause View`, `Autoscroll`, стандартное копирование выделения
-  через `Ctrl+C`, markdown/JSON export для ручного сохранения.
+- filters, `Pause View`, `Autoscroll`, стандартное копирование выделения через `Ctrl+C`, markdown/JSON export;
+- фоновый монитор (автостарт) НЕ показывает фреймы в таблице, только логирует; таблица заполняется после нажатия `Start Listen`.
 
 `Conductor Emulator`:
 
-- `System Scan`;
-- read-only sender: `Conductor-compatible 0x10`;
-- response window default `1000 ms`;
-- `Mock mode` для UI simulation;
-- real scan без `Mock mode`: broadcast `F001 GET_DEVICE_INFO`,
-  `dst=0x00`, `src=0x10`, `DLC=8`;
-- верхняя строка называется `Last scan`, это не статус системы;
-- responders table показывает фактические ответы исполнителей.
-- real scan требует готового CAN adapter: interface exists, link up, не
-  BUS-OFF, bitrate совпадает если читается из SocketCAN.
-- TX/RX активного scan пишутся в session log и auto-file даже если
-  `Start Listen` выключен. При последующем `Start Listen` таблица подтягивает
-  видимые записи текущей сессии после последнего `Clear View`.
-- вкладки участников показывают `Scan: seen/not seen`; `NodeID`,
-  `DeviceType`, `Firmware` должны появляться только из ответа scan.
+- `System Scan` для обнаружения исполнителей (broadcast `0xF001`);
+- responders table показывает фактические ответы исполнителей;
+- **Fluidics Direct Test (Target: Pump Board 0x30)**: пульт ручного управления нагрузками (насосами/клапанами) на шине CAN с выбором канала (0-15) и длительности (мс).
+- Кнопки: `Run Pump (0x0201)`, `Start (0x0202)`, `Stop (0x0203)`, `Open Valve (0x0204)`, `Close Valve (0x0205)`.
+- Все ручные команды пишутся в live лог `CAN Workbench` и в авто-лог.
 
-## Подтверждено Пользователем
+`Fluidics` (Вкладка участника):
+- Автоматическая динамическая визуализация состояния каналов (13 насосов, 3 клапана) в реальном времени;
+- Зеленая подсветка активных нагрузок (с заполнением QProgressBar) и сброс в серый цвет при выключении;
+- Автовыключение индикации по кадру `DONE` для `PUMP_RUN_DURATION (0x0201)` и постоянное удержание во включенном состоянии для `PUMP_START (0x0202)` до прихода явной команды останова/DONE.
 
-Adapter setup/listen:
+`Host Emulator`:
+- Панель выбора COM-порта (через `pyserial`), скорости (Baudrate, по умолчанию 9600) с возможностью перезагрузки списка;
+- Кнопка «Connect / Disconnect» и индикатор состояния;
+- Окно «Exchange Monitor» для отображения логов обмена (TX/RX/INFO/ERROR);
+- Бэкенд-сервис `HostEmulatorService` в фоновом режиме читает сырые байты из последовательного порта.
+- Блок кнопок запуска хост-команд: `GET_STATUS (0x1000)`, `GET_VERSION (0x1003)`, `GET_DATETIME (0x1005)`, `SENSOR_GET_ALL_TEMPS (0x9010)`, и `INIT (0x1002)` с выбором маски.
+- Кастомная ручная отправка команд по Hex-коду и параметрам.
 
-- `Bring Up Link` выполняется через GUI;
-- CAN log сохраняется, `Auto File Log` включается при старте Studio;
-- `Pause View` не теряет кадры: при снятии паузы накопленные кадры появляются;
-- стандартное копирование выделения в таблице работает через `Ctrl+C`;
-- bus statistics без подключенных устройств показывают нули.
+## Структура логов
 
-Real `System Scan` без подключенных исполнителей:
+- Файлы логов хранятся в `logs/` (корень проекта не засоряется)
+- `logs/can_bus_log_auto.md` — append-only авто-лог, включён по умолчанию
+- Ротация: если авто-лог не обновлялся более 3 дней, при старте Studio он архивируется в `logs/can_bus_log_auto_YYYYMMDD.md`
+- `logs/` добавлен в `.gitignore`
+- Ручное сохранение (`Save Log`) активно даже при включённом авто-логе
 
-```text
-INFO:root:System scan: TX broadcast F001 dst=0x00 src=0x10 on can0, window=1000 ms
-INFO:root:System scan complete: 0 responder(s).
-```
+## Подтверждено на Реальном Стенде (Успешно)
 
-В окне прослушивания подтвержден один TX:
-
-```text
-Time=...; Dir=TX; Prio=0; Msg Type=COMMAND;
-Cmd=0xF001; Cmd Label=SRV_GET_DEVICE_INFO;
-Src=0x10; Dst=0x00; CAN ID=0x00001000; DLC=8;
-Data=01 F0 00 00 00 00 00 00
-```
-
-Исправлено по ходу тестов:
-
-- native segfault при активном `System Scan` через `python-can`;
-- active broadcast переведен на Linux raw socket `socket.AF_CAN`;
-- `python-can` оставлен только для passive `Start Listen`;
-- дублирование TX при включенном `Start Listen`;
-- теперь при passive monitor scan не дублирует TX в bus log;
-- активный scan без `Start Listen` пишет TX/RX в session log и auto-file;
-- `Start Listen` подтягивает текущую видимую историю сессии в таблицу;
-- `Auto File Log` стал append-only историей запусков, а не файлом только
-  текущего запуска.
-
-Real `System Scan` с подключенной платой фотометра подтвержден пользователем.
-
-Фактическая последовательность:
-
-```text
-TX F001 SRV_GET_DEVICE_INFO broadcast src=0x10 dst=0x00
-RX ACK  src=0x50 dst=0x10 cmd=0xF001
-RX DATA src=0x50 data=02 00 04 01 00 08 0C 22
-RX DATA src=0x50 data=02 01 07 14 52 16 30 30
-RX DATA src=0x50 data=02 82 30 30 30 32 00 00
-RX DONE src=0x50 dst=0x10 cmd=0xF001
-```
-
-Текущая расшифровка F001:
-
-```text
-NodeID:     0x50
-DeviceType: 0x04 Photometer
-Firmware:   1.0
-Channels:   8
-Status:     DONE
-```
+- Соединение Host Emulator по USB VCP к плате дирижера STM32H723 работает стабильно на скорости 9600.
+- Системные VCP-команды `GET_STATUS`, `GET_VERSION`, `GET_DATETIME` возвращают корректные ответы. Версия прошивки дирижера: v1.0 Build 42 (2026-04-13).
+- **Обход блокировки дирижера:** При старте дирижер уходит в ошибку `0x0005` (`ERR_NOT_INIT`), блокируя все команды. Разблокировка выполняется последовательностью: `EMERGENCY_STOP (0x1010)` (взвод Latch) -> `INIT (0x1002)` с маской `0x00` -> Переход дирижера в состояние `Ready` (0x0000).
+- **Тесты нагрузок Fluidics:**
+  - `PUMP_RUN_DURATION (0x0201)` успешно включает кулер на каналах 1 и 2 на заданное время.
+  - `PUMP_START (0x0202)` и `PUMP_STOP (0x0203)` принудительно включают/выключают нагрузку.
+  - Попытка повторного запуска занятого канала возвращает статус `CAN_ERR_DEVICE_BUSY (0x0003)`.
+  - Все фреймы декодируются с именами команд на вкладке прослушивания CAN.
+- **Динамическая визуализация:**
+  - Индикаторы ячеек насосов/клапанов автоматически зажигаются зеленым цветом и сбрасываются в серый цвет (`Stopped` / `Closed`) по приходящим с платы сообщениям `DONE`.
+  - Фоновый монитор шины CAN запускается автоматически на старте приложения (с отложенным стартом на 100 мс через `QTimer.singleShot` в контексте `QEventLoop`), исключая необходимость ручной активации Workbench для работы визуализации.
+  - При `System Scan` активные состояния каналов жидкостной вкладки больше не стираются, если плата `0x30` находится онлайн.
 
 ## Следующая Практическая Задача
 
-Сначала закрыть оставшийся inventory gap, затем переходить к transaction layer.
+После полной верификации ручного управления нагрузками переходить к:
 
-Ближайший cleanup перед расширением команд:
+1. **Точечному транзакционному слою CAN (Phase 2):**
+   - Вынести scan/fluidic exchange в общий transaction/service layer;
+   - Формализовать жизненный цикл `ACK -> DATA... -> DONE/NACK` на сырых сокетах SocketCAN точка-точка;
+   - Написать `ServiceClient` для точечных `F001 GET_DEVICE_INFO`, `F004 GET_UID`, `F007 GET_STATUS`.
+   - Интегрировать автоматический опросUID и расширенного статуса для обнаруженных плат.
 
-- убрать fallback выбора вкладки участника по `NodeID`, если `DeviceType` не
-  пришел из ответа;
-- унифицировать placeholder для нераспознанных identity-полей;
-- оставить нераспознанную плату в responders table, не назначая ее доменной
-  вкладке без `DeviceType`;
-- проверить, что во вкладках участников нет hardcoded status/identity.
-
-Дальше основной технический слой:
-
-- вынести текущий scan exchange в общий transaction/service layer;
-- formalize lifecycle `ACK -> DATA... -> DONE/NACK`;
-- добавить service client для `F001 GET_DEVICE_INFO`, `F004 GET_UID`,
-  `F007 GET_STATUS`;
-- после этого проектировать batch command session runner: выбранные команды
-  выполняются в одной сессии, все кадры и результаты уходят в session log.
-
-Базовый сценарий проверки после cleanup:
-
-```text
-1. Подключить одну executor-плату к isolated executor CAN bus.
-2. CAN Workbench -> Bring Up Link.
-3. Auto File Log остается включенным.
-4. Conductor Emulator -> Mock mode OFF.
-5. Conductor Emulator -> System Scan.
-6. CAN Workbench -> Start Listen.
-7. Проверить, что таблица подтянула текущую историю после последнего
-   `Clear View`, а файл auto-log содержит session marker и exchange.
-```
-
-Ожидаемо:
-
-- приложение не падает;
-- в CAN log один TX `F001` от `src=0x10` к `dst=0x00`;
-- executor отвечает ACK/DATA/DONE или NACK;
-- ответы группируются по фактическому `src NodeID`;
-- responders table заполняется;
-- соответствующая вкладка участника обновляется только если из ответа получен
-  распознанный `DeviceType`;
-- `Last scan` показывает количество responders, не оценивая состояние системы.
+2. **Проектированию сессионного запуска (Batch Command Runner):**
+   - Возможность формировать список команд в UI и запускать их в одной сессии с общим логом.
 
 ## Hard Rules
 
 - `dds240_global_config.h` - источник истины для CAN constants.
+- Хост-протокол общения с Conductor по USB является строго бинарным **`CM>`** (с CRC и контролем длины), а не JSON.
 - Не считать `NodeID` равным `DeviceType`.
 - Не выбирать доменную вкладку по `NodeID`, если `DeviceType` не декодирован.
 - Executor bus: 29-bit Extended ID, strict `DLC=8`, zero padding.
-- Lifecycle: `ACK -> DATA... -> DONE` или `ACK -> NACK`.
-- `DONE` терминальный; `DATA` после `DONE/NACK` stale.
-- `F020/F021` только roadmap/read-only, не baseline.
-- Status/identity в Studio не хардкодятся: только protocol response или
-  placeholder.
-- Bench Conductor Emulator допустим только если реальный H723 Conductor
-  отсутствует, отключен или silent/service-suspended.
-- Если H723 активен на executor-шине, CAN adapter работает как passive monitor.
+- Status/identity в Studio не хардкодятся: только protocol response или placeholder.
+- Единый источник протокольных констант — `domain.dds240_decoder` (не `core.protocol`, он удалён).
+- Фоновый монитор CAN стартует автоматически, но не показывает фреймы в таблице до нажатия `Start Listen`.
 
 ## Проверочные Команды
 
 ```bash
-python -m py_compile $(find . -path './.venv' -prune -o -name '*.py' -print)
+.venv/bin/python -m py_compile $(find . -path './.venv' -prune -o -name '*.py' -print)
 git diff --check
-QT_QPA_PLATFORM=offscreen timeout 3s python main.py
+QT_QPA_PLATFORM=offscreen timeout 3s .venv/bin/python main.py
 git status --short --untracked-files=all
 ```
 
-`This plugin does not support propagateSizeHints()` в offscreen smoke-test не
-считать ошибкой.
-
 ## Коммит
 
-Текст коммита уже подготовлен по запросу пользователя, но коммит не выполнять
-без отдельной команды пользователя.
+Коммит не выполнять без отдельной команды пользователя.

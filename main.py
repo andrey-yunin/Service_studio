@@ -5,28 +5,21 @@ from PySide6.QtWidgets import QApplication
 from qasync import QEventLoop
 
 from application.conductor_emulator_service import ConductorEmulatorService
+from application.host_emulator_service import HostEmulatorService
 from domain.adapter_models import AdapterCanState
-from core.transport import CanTransport
-from core.transaction import TransactionManager
 from core.discovery import DiscoveryManager
 from views.main_window import MainWindow
 from views.log_console import LogHandler
-
-DEVICE_TYPE_STEP_MOTORS = 0x01
-DEVICE_TYPE_THERMO = 0x02
-DEVICE_TYPE_FLUIDICS = 0x03
-DEVICE_TYPE_PHOTOMETER = 0x04
 
 
 class AppController:
     """
     Controller that connects UI events with application logic.
     """
-    def __init__(self, transport, tm, discovery):
-        self.transport = transport
-        self.tm = tm
-        self.discovery = discovery
+    def __init__(self):
+        self.discovery = DiscoveryManager()
         self.conductor_emulator = ConductorEmulatorService()
+        self.host_emulator = HostEmulatorService()
         self.window = None
         self._scan_task = None
 
@@ -34,6 +27,24 @@ class AppController:
         self.window = window
         self.window.discovery.node_selected.connect(self.handle_node_selected)
         self.window.conductor_emulator_view.system_scan_requested.connect(self.handle_scan)
+        self.window.conductor_emulator_view.emulator_command_requested.connect(self.handle_emulator_command)
+        self.window.can_workbench_view.service.add_frame_listener(self.handle_can_frame_for_fluidics)
+
+        # Host emulator connections
+        self.window.host_emulator_view.connect_requested.connect(self.handle_host_connect)
+        self.window.host_emulator_view.disconnect_requested.connect(self.handle_host_disconnect)
+        self.window.host_emulator_view.command_requested.connect(self.handle_host_command)
+        self.host_emulator.log_received.connect(self.window.host_emulator_view.append_log)
+        self.host_emulator.state_changed.connect(self.window.host_emulator_view.set_connected_state)
+
+    def handle_host_connect(self, port, baudrate):
+        self.host_emulator.connect(port, baudrate)
+
+    def handle_host_disconnect(self):
+        self.host_emulator.disconnect()
+
+    def handle_host_command(self, cmd_code, params):
+        self.host_emulator.send_command(cmd_code, params)
 
     def handle_scan(self):
         if self._scan_task is not None and not self._scan_task.done():
@@ -174,53 +185,139 @@ class AppController:
         info = self.discovery.discovered_nodes.get(addr)
         if info:
             self.window.select_participant_for_info(addr, info)
-            if info.get("type_id") == DEVICE_TYPE_THERMO:
-                import random
-                temps = [random.uniform(20.0, 45.0) for _ in range(8)]
-                self.window.thermo_view.update_temps(temps)
-                
             self.window.statusBar().showMessage(f"Selected Node: 0x{addr:02X}")
 
-async def can_reader_task(transport, tm):
-    while True:
-        if transport.bus:
-            try:
-                msg = transport.bus.recv(0.01)
-                if msg:
-                    await tm.process_incoming(msg)
-            except Exception as e:
-                logging.error(f"CAN Receive Error: {e}")
-        await asyncio.sleep(0.001)
+    def handle_emulator_command(self, node_id, cmd_code, channel, param):
+        asyncio.create_task(self._run_emulator_command(node_id, cmd_code, channel, param))
+
+    async def _run_emulator_command(self, node_id, cmd_code, channel, param):
+        if not self.window.can_workbench_view.apply_current_config():
+            self.window.statusBar().showMessage("Command failed: invalid CAN config.")
+            return
+
+        config = self.window.can_workbench_view.service.config
+        snapshot = self.window.can_workbench_view.service.get_adapter_snapshot()
+        readiness_error = self._scan_readiness_error(snapshot, config)
+        if readiness_error:
+            self.window.statusBar().showMessage(f"Command failed: {readiness_error}")
+            return
+
+        self.window.statusBar().showMessage(
+            f"Sending command 0x{cmd_code:04X} to 0x{node_id:02X} ch={channel} param={param}..."
+        )
+        logging.info(
+            "Emulator Command: TX command 0x%04X to 0x%02X ch=%d param=%d on %s",
+            cmd_code,
+            node_id,
+            channel,
+            param,
+            config.interface,
+        )
+
+        result = await self.conductor_emulator.send_command(config.interface, node_id, cmd_code, channel, param)
+        
+        logged_entries = self._record_active_command_frames(result.frames)
+        if result.ok and self.window.can_workbench_view.auto_file_logging_enabled():
+            self.window.can_workbench_view.append_auto_file_entries(logged_entries)
+
+        self.window.statusBar().showMessage("Command sent.")
+
+    def handle_can_frame_for_fluidics(self, entry):
+        raw = entry.raw
+        decoded = entry.decoded
+        if not decoded or not decoded.id_fields:
+            return
+
+        fields = decoded.id_fields
+        
+        # Dispatch to visual console if this is a response from the device
+        if fields.src != 0x10:
+            self.window.conductor_emulator_view.device_log_received.emit(fields.src, decoded)
+            
+            # Dispatch health metrics to the specific ParticipantView tab
+            if getattr(decoded, 'subtype_label', None) == 'DATA' and len(decoded.payload) == 6:
+                import struct
+                metric_id, value = struct.unpack('<HI', decoded.payload)
+                METRIC_NAMES = {
+                    1: "RX_TOTAL", 2: "TX_TOTAL", 3: "RX_Q_OVF", 4: "TX_Q_OVF",
+                    5: "DISPATCH_OVF", 6: "DROP_NOT_EXT", 7: "DROP_WRONG_DST",
+                    8: "DROP_WRONG_TYPE", 9: "DROP_WRONG_DLC", 10: "TX_MB_TOUT",
+                    11: "TX_HAL_ERR", 12: "ERR_CB", 13: "ERR_WARN", 14: "ERR_PASSIVE",
+                    15: "BUS_OFF", 16: "LAST_HAL_ERR", 17: "LAST_ESR", 18: "APP_Q_OVF"
+                }
+                if metric_id in METRIC_NAMES:
+                    m_name = METRIC_NAMES[metric_id]
+                    for view in self.window.participant_views.values():
+                        if view.current_node_id == fields.src:
+                            view.update_stats(m_name, value)
+
+        # We only care about Node 0x30 (Fluidics) for the Fluidics tab
+        if fields.dst != 0x30 and fields.src != 0x30:
+            return
+
+        logging.info(
+            "Fluidics Frame Intercepted: src=0x%02X dst=0x%02X type=%s cmd=0x%04X data=%s",
+            fields.src,
+            fields.dst,
+            decoded.frame_type,
+            decoded.command_code or 0,
+            raw.data.hex(),
+        )
+
+        # Check commands sent TO Node 0x30
+        if fields.dst == 0x30 and decoded.frame_type == "COMMAND":
+            import struct
+            cmd = decoded.command_code
+            if cmd in (0x0201, 0x0202, 0x0203, 0x0204, 0x0205):
+                if len(raw.data) >= 3:
+                    channel = raw.data[2]
+                    if cmd == 0x0201:  # RUN_DURATION
+                        duration = struct.unpack_from("<I", raw.data, 3)[0] if len(raw.data) >= 7 else 0
+                        self.window.fluidics_view.update_channel_state(channel, True, f"Running ({duration}ms)")
+                    elif cmd == 0x0202:  # START
+                        self.window.fluidics_view.update_channel_state(channel, True, "Running (ON)")
+                    elif cmd == 0x0203:  # STOP
+                        self.window.fluidics_view.update_channel_state(channel, False, "Stopped")
+                    elif cmd == 0x0204:  # VALVE_OPEN
+                        self.window.fluidics_view.update_channel_state(channel, True, "Open")
+                    elif cmd == 0x0205:  # VALVE_CLOSE
+                        self.window.fluidics_view.update_channel_state(channel, False, "Closed")
+
+        # Check DONE responses FROM Node 0x30
+        elif fields.src == 0x30 and decoded.frame_type == "DONE":
+            cmd = decoded.command_code
+            if cmd in (0x0201, 0x0202, 0x0203, 0x0204, 0x0205):
+                if len(raw.data) >= 4:
+                    channel = raw.data[3]
+                    if cmd in (0x0201, 0x0203):
+                        self.window.fluidics_view.update_channel_state(channel, False, "Stopped")
+                    elif cmd == 0x0202:
+                        self.window.fluidics_view.update_channel_state(channel, True, "Running (ON)")
+                    elif cmd == 0x0204:
+                        self.window.fluidics_view.update_channel_state(channel, True, "Open")
+                    elif cmd == 0x0205:
+                        self.window.fluidics_view.update_channel_state(channel, False, "Closed")
 
 async def main():
     app = QApplication(sys.argv)
     loop = QEventLoop(app)
     asyncio.set_event_loop(loop)
 
-    # Core setup
-    transport = CanTransport(interface='virtual', channel='vcan0')
-    transport.connect()
-    
-    tm = TransactionManager(transport)
-    discovery = DiscoveryManager(tm)
-    
-    # Controller
-    controller = AppController(transport, tm, discovery)
-    
-    # UI
+    logging.basicConfig(level=logging.INFO)
+    logging.getLogger().setLevel(logging.INFO)
+
+    controller = AppController()
     window = MainWindow(controller)
     controller.set_window(window)
-    
-    # GUI console logging
+
     handler = LogHandler(window.console)
     handler.setFormatter(logging.Formatter('%(asctime)s [%(levelname)s] %(message)s', '%H:%M:%S'))
     logging.getLogger().addHandler(handler)
-    logging.getLogger().setLevel(logging.INFO)
-    
+
     logging.info("Analyzer Service Studio started.")
 
-    # Background tasks
-    asyncio.create_task(can_reader_task(transport, tm))
+    from PySide6.QtCore import QTimer
+    QTimer.singleShot(100, window.can_workbench_view.start_background_monitoring)
 
     window.show()
 

@@ -1,11 +1,9 @@
 import asyncio
-import struct
 import logging
 from typing import Dict
-from core.protocol import CanCmd
 
 
-MOCK_EXECUTORS = {
+MOCK_EXECUTORS: dict[int, dict] = {
     0x20: {
         "addr": 0x20,
         "type_id": 0x01,
@@ -48,67 +46,18 @@ MOCK_EXECUTORS = {
     },
 }
 
-ROLE_BY_DEVICE_TYPE = {
-    0x01: "Step Motors",
-    0x02: "Thermo",
-    0x03: "Fluidics",
-    0x04: "Photometer",
-}
-
-CHANNELS_BY_DEVICE_TYPE = {
-    0x01: 8,
-    0x02: 8,
-    0x03: 16,
-    0x04: 8,
-}
 
 class DiscoveryManager:
-    def __init__(self, transaction_manager):
-        self.tm = transaction_manager
+    def __init__(self):
         self.discovered_nodes: Dict[int, dict] = {}
 
-    async def scan_bus(self, start_addr=0x02, end_addr=0x7F):
+    async def scan_bus(self) -> Dict[int, dict]:
         self.discovered_nodes.clear()
-        logging.info("Initiating Network Discovery...")
-        
-        # Если шина не подключена или это 'virtual', мы не ждем реальных тайм-аутов
-        if not self.tm.transport.bus or self.tm.transport.interface == 'virtual':
-            self.discovered_nodes.update(MOCK_EXECUTORS)
-            logging.info("Virtual/Mock mode active. Nodes added instantly.")
-            await asyncio.sleep(0.5) # Небольшая пауза для эффекта работы
-            return self.discovered_nodes
-
-        # Реальное сканирование (для socketcan/pcan)
-        semaphore = asyncio.Semaphore(10)
-        async def sem_probe(addr):
-            async with semaphore:
-                return await self._probe_node(addr)
-
-        await asyncio.gather(*(sem_probe(addr) for addr in range(start_addr, end_addr + 1)))
+        self.discovered_nodes.update(
+            {k: dict(v) for k, v in MOCK_EXECUTORS.items()}
+        )
+        logging.info(
+            "Mock scan complete: %d responder(s).", len(self.discovered_nodes)
+        )
+        await asyncio.sleep(0.5)
         return self.discovered_nodes
-
-    async def _probe_node(self, addr):
-        result = await self.tm.send_command(addr, CanCmd.SRV_GET_DEVICE_INFO, timeout=0.5)
-        
-        if result["status"] == "OK":
-            data = result["data"]
-            if len(data) >= 4:
-                # Парсим базовый ответ: Type ID, FW Version
-                # Напомню структуру из симулятора: SubType(1) + Seq(1) + TypeID(1) + FW(2) + ...
-                # TransactionManager уже убрал SubType и Seq из data
-                type_id = data[0]
-                fw_ver = struct.unpack("<H", data[1:3])[0]
-                
-                info = {
-                    "addr": addr,
-                    "type_id": type_id,
-                    "role": ROLE_BY_DEVICE_TYPE.get(type_id, "Executor"),
-                    "fw_version": f"{fw_ver >> 8}.{fw_ver & 0xFF}",
-                    "channels": CHANNELS_BY_DEVICE_TYPE.get(type_id, "not decoded"),
-                    "status": "Online",
-                    "last_seen": "scan",
-                }
-                self.discovered_nodes[addr] = info
-                logging.info(f"Found Node at 0x{addr:02X}: Type=0x{type_id:02X}, FW={info['fw_version']}")
-                return info
-        return None

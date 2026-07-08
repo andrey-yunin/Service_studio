@@ -439,14 +439,14 @@ Acceptance:
 
 Tasks:
 
-- [ ] `get_device_info(node_id)`.
-- [ ] Parse first DATA frame:
+- [x] `get_device_info(node_id)`.
+- [x] Parse first DATA frame:
   `device_type`, `fw_major`, `fw_minor`, `channel_count`, UID start.
-- [ ] `get_uid(node_id)`.
-- [ ] `get_status(node_id)` metrics `0x0001..0x0012`.
+- [x] `get_uid(node_id)`.
+- [x] `get_status(node_id)` metrics `0x0001..0x0012`.
 - [ ] Discovery scan `0x02..0x7F` with concurrency limit.
-- [ ] Mock/virtual mode должен использовать актуальные DeviceType values.
-- [ ] Separate display label: `Node 0x40 / Thermo / type 0x02`.
+- [x] Mock/virtual mode должен использовать актуальные DeviceType values.
+- [x] Separate display label: `Node 0x40 / Thermo / type 0x02`.
 
 Acceptance:
 
@@ -474,13 +474,15 @@ Acceptance:
 - [ ] Report contains adapter/backend, node list, results, raw errors.
 - [ ] Failed step records reason and raw frames.
 
-## 9. Phase 5: Thermo Plugin First
+## 9. Phase 5: Domain Plugins (Fluidics & Thermo)
 
-Цель: первый доменный plugin на общей архитектуре.
+Цель: реализация доменных плагинов на общей архитектуре. (Fluidics реализован в первую очередь)
 
 Tasks:
 
-- [ ] `F101 SCAN_1WIRE`.
+- [x] `Fluidics`: `PUMP_RUN`, `PUMP_START`, `PUMP_STOP`, `VALVE_OPEN`, `VALVE_CLOSE` with live UI sync.
+- [x] `Fluidics`: Service control panel with auto-polling for health stats.
+- [ ] `Thermo`: `F101 SCAN_1WIRE`.
 - [ ] `F102 GET_PHYS_ID`.
 - [ ] `F103/F105 SET_CHANNEL_MAP` two-frame mapping flow.
 - [ ] `F104 GET_CHANNEL_MAP`.

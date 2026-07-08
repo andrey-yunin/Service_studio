@@ -9,6 +9,7 @@ from views.discovery_panel import DiscoveryPanel
 from views.log_console import LogConsole
 from views.can_workbench_view import CanWorkbenchView
 from views.conductor_emulator_view import ConductorEmulatorView
+from views.host_emulator_view import HostEmulatorView
 from views.participant_views import FluidicsView, PhotometerView, StepMotorsView, ThermoParticipantView
 
 
@@ -17,13 +18,6 @@ PARTICIPANT_BY_DEVICE_TYPE = {
     0x02: "thermo",
     0x03: "fluidics",
     0x04: "photometer",
-}
-
-PARTICIPANT_BY_NODE_ID = {
-    0x20: "step_motors",
-    0x30: "fluidics",
-    0x40: "thermo",
-    0x50: "photometer",
 }
 
 
@@ -48,6 +42,7 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.can_workbench_view = CanWorkbenchView()
         self.conductor_emulator_view = ConductorEmulatorView()
+        self.host_emulator_view = HostEmulatorView()
         self.thermo_view = ThermoParticipantView()
         self.step_motors_view = StepMotorsView()
         self.fluidics_view = FluidicsView()
@@ -62,6 +57,7 @@ class MainWindow(QMainWindow):
         
         self.tabs.addTab(self.can_workbench_view, "CAN Workbench")
         self.tabs.addTab(self.conductor_emulator_view, "Conductor Emulator")
+        self.tabs.addTab(self.host_emulator_view, "Host Emulator")
         self._add_participant_tab("thermo", self.thermo_view, "Thermo")
         self._add_participant_tab("step_motors", self.step_motors_view, "Step Motors")
         self._add_participant_tab("fluidics", self.fluidics_view, "Fluidics")
@@ -99,15 +95,17 @@ class MainWindow(QMainWindow):
         self.tabs.setTabIcon(index, _status_icon(color))
 
     def update_participants_from_nodes(self, nodes: dict[int, dict]):
-        for key in self.participant_views:
-            self.set_participant_online(key, False)
-
+        discovered_keys = set()
         for node_id, info in nodes.items():
             key = participant_key_for_info(node_id, info)
-            if key is None:
-                continue
-            self.participant_views[key].update_identity(info)
-            self.set_participant_online(key, True)
+            if key is not None:
+                discovered_keys.add(key)
+                self.participant_views[key].update_identity(info)
+                self.set_participant_online(key, True)
+
+        for key in self.participant_views:
+            if key not in discovered_keys:
+                self.set_participant_online(key, False)
 
     def select_participant_for_info(self, node_id: int, info: dict):
         key = participant_key_for_info(node_id, info)
@@ -120,7 +118,7 @@ class MainWindow(QMainWindow):
 
 def participant_key_for_info(node_id: int, info: dict) -> str | None:
     type_id = info.get("type_id")
-    return PARTICIPANT_BY_DEVICE_TYPE.get(type_id) or PARTICIPANT_BY_NODE_ID.get(node_id)
+    return PARTICIPANT_BY_DEVICE_TYPE.get(type_id)
 
 
 def _status_icon(color: QColor) -> QIcon:

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 from pathlib import Path
+import time
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QKeySequence, QShortcut
@@ -68,7 +70,9 @@ class CanWorkbenchView(QWidget):
     def __init__(self):
         super().__init__()
         helper_path = Path(__file__).resolve().parents[1] / "scripts" / "init_can.sh"
-        self.auto_log_path = Path(__file__).resolve().parents[1] / "can_bus_log_auto.md"
+        logs_dir = Path(__file__).resolve().parents[1] / "logs"
+        logs_dir.mkdir(exist_ok=True)
+        self.auto_log_path = logs_dir / "can_bus_log_auto.md"
         self.service = CanWorkbenchService(
             AdapterConfig(),
             privileged_runner=PrivilegedCommandRunner(helper_path),
@@ -76,11 +80,26 @@ class CanWorkbenchView(QWidget):
         self.service.add_frame_listener(self._append_frame)
         self._session_history_available = False
         self._auto_file_session_started = False
+        self.log_table_active = False
 
         self._build_ui()
         self._refresh_setup_preview()
         self._refresh_session_label()
         self._handle_auto_file_log_toggled(self.auto_file_log_check.isChecked())
+
+    def start_background_monitoring(self):
+        # If CAN interface is already up, start background monitoring immediately
+        import logging
+        snapshot = self.service.get_adapter_snapshot()
+        logging.info(
+            "Startup CAN adapter check: interface=%s exists=%s is_up=%s can_state=%s",
+            snapshot.config.interface,
+            snapshot.state.exists,
+            snapshot.state.is_up,
+            snapshot.state.can_state
+        )
+        if snapshot.state.is_up:
+            asyncio.create_task(self._start_monitoring_task_bg())
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
@@ -337,6 +356,7 @@ class CanWorkbenchView(QWidget):
             result = await self.service.configure_adapter()
             if result.ok:
                 QMessageBox.information(self, "CAN setup", "CAN adapter configured.")
+                asyncio.create_task(self._start_monitoring_task_bg())
             else:
                 QMessageBox.warning(
                     self,
@@ -358,6 +378,7 @@ class CanWorkbenchView(QWidget):
 
     async def _shutdown_adapter_task(self):
         try:
+            await self.service.stop_monitoring()
             result = await self.service.shutdown_adapter()
             if result.ok:
                 QMessageBox.information(self, "CAN link", "CAN link brought down.")
@@ -387,7 +408,16 @@ class CanWorkbenchView(QWidget):
         if not self._apply_config_from_inputs():
             return
         self.start_btn.setEnabled(False)
-        asyncio.create_task(self._start_monitoring_task())
+        self.stop_btn.setEnabled(True)
+        self.log_table_active = True
+
+        if not self.service.monitor.is_running:
+            asyncio.create_task(self._start_monitoring_task())
+        else:
+            self._session_history_available = True
+            self._refresh_session_label()
+            self._refresh_frame_table()
+            self.capture_state_label.setText(f"Capture: listening on {self.service.config.interface}")
 
     async def _start_monitoring_task(self):
         try:
@@ -395,21 +425,31 @@ class CanWorkbenchView(QWidget):
             self._session_history_available = True
             self._refresh_session_label()
             self._refresh_frame_table()
-            self.stop_btn.setEnabled(True)
             self.capture_state_label.setText(f"Capture: listening on {self.service.config.interface}")
         except Exception as exc:
             self.start_btn.setEnabled(True)
+            self.stop_btn.setEnabled(False)
+            self.log_table_active = False
             self.capture_state_label.setText("Capture: monitor failed")
             QMessageBox.warning(self, "Monitor failed", str(exc))
 
+    async def _start_monitoring_task_bg(self):
+        import logging
+        try:
+            await self.service.start_monitoring()
+            self._session_history_available = True
+            self._refresh_session_label()
+            self.capture_state_label.setText(f"Capture: background monitoring active on {self.service.config.interface}")
+            logging.info("Background CAN monitor started successfully on %s", self.service.config.interface)
+        except Exception as exc:
+            self.capture_state_label.setText("Capture: background monitor failed")
+            logging.exception("Background CAN monitor failed to start:")
+
     def stop_monitoring(self):
         self.stop_btn.setEnabled(False)
-        asyncio.create_task(self._stop_monitoring_task())
-
-    async def _stop_monitoring_task(self):
-        await self.service.stop_monitoring()
         self.start_btn.setEnabled(True)
-        self.capture_state_label.setText("Capture: stopped")
+        self.log_table_active = False
+        self.capture_state_label.setText("Capture: logging paused, background monitoring active")
 
     def clear_log(self):
         self.service.clear_view()
@@ -446,6 +486,8 @@ class CanWorkbenchView(QWidget):
         self._refresh_session_label()
         self._append_auto_file_frame_if_enabled(entry)
         if not entry.visible_in_live:
+            return
+        if not self.log_table_active:
             return
         if self.pause_check.isChecked() or not self._entry_matches_filters(entry):
             return
@@ -539,9 +581,23 @@ class CanWorkbenchView(QWidget):
             lines.append(f"{name}: {value}{suffix}")
         return "\n".join(lines)
 
+    def _rotate_auto_log_if_needed(self):
+        if not self.auto_log_path.exists():
+            return
+        max_age = 3 * 24 * 60 * 60
+        age = time.time() - self.auto_log_path.stat().st_mtime
+        if age > max_age:
+            import logging
+            archive_name = f"can_bus_log_auto_{datetime.now():%Y%m%d}.md"
+            archive_path = self.auto_log_path.parent / archive_name
+            self.auto_log_path.rename(archive_path)
+            self._auto_file_session_started = False
+            logging.info("Auto-log rotated: %s -> %s", self.auto_log_path.name, archive_name)
+
     def _append_auto_file_session_if_needed(self):
         if not self.auto_file_log_check.isChecked() or self._auto_file_session_started:
             return
+        self._rotate_auto_log_if_needed()
         self.service.append_auto_log_session(self.auto_log_path)
         self._auto_file_session_started = True
 
