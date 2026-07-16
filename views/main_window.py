@@ -10,7 +10,9 @@ from views.log_console import LogConsole
 from views.can_workbench_view import CanWorkbenchView
 from views.conductor_emulator_view import ConductorEmulatorView
 from views.host_emulator_view import HostEmulatorView
-from views.participant_views import FluidicsView, PhotometerView, StepMotorsView, ThermoParticipantView
+from views.participant_views import (
+    FluidicsView, PhotometerView, ScannerView, StepMotorsView, ThermoParticipantView,
+)
 
 
 PARTICIPANT_BY_DEVICE_TYPE = {
@@ -18,6 +20,7 @@ PARTICIPANT_BY_DEVICE_TYPE = {
     0x02: "thermo",
     0x03: "fluidics",
     0x04: "photometer",
+    0x05: "scanner",
 }
 
 
@@ -47,11 +50,13 @@ class MainWindow(QMainWindow):
         self.step_motors_view = StepMotorsView()
         self.fluidics_view = FluidicsView()
         self.photometer_view = PhotometerView()
+        self.scanner_view = ScannerView()
         self.participant_views = {
             "thermo": self.thermo_view,
             "step_motors": self.step_motors_view,
             "fluidics": self.fluidics_view,
             "photometer": self.photometer_view,
+            "scanner": self.scanner_view,
         }
         self.participant_tab_indexes = {}
         
@@ -62,6 +67,7 @@ class MainWindow(QMainWindow):
         self._add_participant_tab("step_motors", self.step_motors_view, "Step Motors")
         self._add_participant_tab("fluidics", self.fluidics_view, "Fluidics")
         self._add_participant_tab("photometer", self.photometer_view, "Photometer")
+        self._add_participant_tab("scanner", self.scanner_view, "Scanner")
         
         self.h_splitter.addWidget(self.tabs)
         self.h_splitter.setStretchFactor(1, 4)

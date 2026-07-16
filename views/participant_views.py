@@ -12,8 +12,10 @@ from PySide6.QtWidgets import (
     QTableWidgetItem,
     QHeaderView,
     QCheckBox,
+    QTextEdit,
 )
 from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QFont
 
 
 class ParticipantView(QWidget):
@@ -183,3 +185,73 @@ class PhotometerView(ParticipantView):
     def __init__(self):
         labels = ["340", "405", "450", "510", "546", "578", "630", "670"]
         super().__init__("Photometer", 0x50, 0x04, [f"{wavelength} nm" for wavelength in labels])
+
+
+class ScannerView(ParticipantView):
+    def __init__(self):
+        self.scan_state_label = QLabel("IDLE")
+        self.barcode_display = QTextEdit()
+        self.scan_success_label = QLabel("0")
+        self.scan_timeout_label = QLabel("0")
+        self.scan_error_label = QLabel("0")
+        super().__init__("Scanner", 0x60, 0x05, ["Scanner"])
+        self._build_scanner_ui()
+
+    def _build_scanner_ui(self):
+        group = QGroupBox("Scanner State")
+        layout = QVBoxLayout(group)
+        self.scan_state_label.setAlignment(Qt.AlignCenter)
+        self.scan_state_label.setStyleSheet(
+            "font-size: 14px; font-weight: bold; padding: 6px;"
+            "border: 1px solid #D0D5DD; border-radius: 4px;"
+        )
+        layout.addWidget(self.scan_state_label)
+
+        barcode_group = QGroupBox("Last Barcode")
+        barcode_layout = QVBoxLayout(barcode_group)
+        self.barcode_display.setReadOnly(True)
+        self.barcode_display.setMaximumHeight(80)
+        self.barcode_display.setFont(QFont("monospace", 14))
+        self.barcode_display.setPlaceholderText("no barcode scanned")
+        barcode_layout.addWidget(self.barcode_display)
+        layout.addWidget(barcode_group)
+
+        stats_group = QGroupBox("Scan Statistics")
+        stats_layout = QFormLayout(stats_group)
+        stats_layout.addRow("Successful scans", self.scan_success_label)
+        stats_layout.addRow("Timeouts", self.scan_timeout_label)
+        stats_layout.addRow("Errors", self.scan_error_label)
+        layout.addWidget(stats_group)
+
+        self.layout().addWidget(group)
+
+    def set_scan_state(self, state_text: str, is_active: bool):
+        self.scan_state_label.setText(state_text)
+        color = "#1F8F3A" if is_active else "#777777"
+        self.scan_state_label.setStyleSheet(
+            f"font-size: 14px; font-weight: bold; padding: 6px;"
+            f"color: {color};"
+            f"border: 1px solid #D0D5DD; border-radius: 4px;"
+        )
+
+    def show_barcode(self, text: str):
+        self.barcode_display.setText(text)
+
+    def clear_identity(self):
+        super().clear_identity()
+        self.set_scan_state("IDLE", False)
+        self.barcode_display.clear()
+        self.scan_success_label.setText("0")
+        self.scan_timeout_label.setText("0")
+        self.scan_error_label.setText("0")
+
+    def update_scan_stats(self, success: int = 0, timeout: int = 0, error: int = 0):
+        if success:
+            cur = int(self.scan_success_label.text())
+            self.scan_success_label.setText(str(cur + success))
+        if timeout:
+            cur = int(self.scan_timeout_label.text())
+            self.scan_timeout_label.setText(str(cur + timeout))
+        if error:
+            cur = int(self.scan_error_label.text())
+            self.scan_error_label.setText(str(cur + error))

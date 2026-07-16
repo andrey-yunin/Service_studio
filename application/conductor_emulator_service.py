@@ -31,6 +31,7 @@ ROLE_BY_DEVICE_TYPE = {
     0x02: "Thermo",
     0x03: "Fluidics",
     0x04: "Photometer",
+    0x05: "Scanner",
 }
 
 

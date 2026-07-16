@@ -40,6 +40,10 @@ COMMANDS_BY_DEVICE_TYPE = {
         ("Scan (0x0401)", 0x0401, True, False, ""),
         ("Calibrate (0x0402)", 0x0402, True, False, ""),
         ("Get Wavelength (0x0403)", 0x0403, True, False, ""),
+    ],
+    0x05: [  # Scanner
+        ("Scan Request (0x0601)", 0x0601, False, True, "Timeout (sec, e.g. 10)"),
+        ("Get Last Data (0x0602)", 0x0602, False, False, ""),
     ]
 }
 

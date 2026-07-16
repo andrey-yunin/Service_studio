@@ -22,6 +22,7 @@ class AppController:
         self.host_emulator = HostEmulatorService()
         self.window = None
         self._scan_task = None
+        self._scanner_data_buf = bytearray()
 
     def set_window(self, window):
         self.window = window
@@ -251,7 +252,11 @@ class AppController:
                         if view.current_node_id == fields.src:
                             view.update_stats(m_name, value)
 
-        # We only care about Node 0x30 (Fluidics) for the Fluidics tab
+        # Dispatch per node
+        self._handle_fluidics_frames(fields, decoded, raw)
+        self._handle_scanner_frames(fields, decoded, raw)
+
+    def _handle_fluidics_frames(self, fields, decoded, raw):
         if fields.dst != 0x30 and fields.src != 0x30:
             return
 
@@ -264,26 +269,24 @@ class AppController:
             raw.data.hex(),
         )
 
-        # Check commands sent TO Node 0x30
         if fields.dst == 0x30 and decoded.frame_type == "COMMAND":
             import struct
             cmd = decoded.command_code
             if cmd in (0x0201, 0x0202, 0x0203, 0x0204, 0x0205):
                 if len(raw.data) >= 3:
                     channel = raw.data[2]
-                    if cmd == 0x0201:  # RUN_DURATION
+                    if cmd == 0x0201:
                         duration = struct.unpack_from("<I", raw.data, 3)[0] if len(raw.data) >= 7 else 0
                         self.window.fluidics_view.update_channel_state(channel, True, f"Running ({duration}ms)")
-                    elif cmd == 0x0202:  # START
+                    elif cmd == 0x0202:
                         self.window.fluidics_view.update_channel_state(channel, True, "Running (ON)")
-                    elif cmd == 0x0203:  # STOP
+                    elif cmd == 0x0203:
                         self.window.fluidics_view.update_channel_state(channel, False, "Stopped")
-                    elif cmd == 0x0204:  # VALVE_OPEN
+                    elif cmd == 0x0204:
                         self.window.fluidics_view.update_channel_state(channel, True, "Open")
-                    elif cmd == 0x0205:  # VALVE_CLOSE
+                    elif cmd == 0x0205:
                         self.window.fluidics_view.update_channel_state(channel, False, "Closed")
 
-        # Check DONE responses FROM Node 0x30
         elif fields.src == 0x30 and decoded.frame_type == "DONE":
             cmd = decoded.command_code
             if cmd in (0x0201, 0x0202, 0x0203, 0x0204, 0x0205):
@@ -297,6 +300,85 @@ class AppController:
                         self.window.fluidics_view.update_channel_state(channel, True, "Open")
                     elif cmd == 0x0205:
                         self.window.fluidics_view.update_channel_state(channel, False, "Closed")
+
+    def _handle_scanner_frames(self, fields, decoded, raw):
+        SCANNER_NODE = 0x60
+
+        if fields.dst != SCANNER_NODE and fields.src != SCANNER_NODE:
+            return
+
+        logging.info(
+            "Scanner Frame Intercepted: src=0x%02X dst=0x%02X type=%s cmd=0x%04X data=%s",
+            fields.src,
+            fields.dst,
+            decoded.frame_type,
+            decoded.command_code or 0,
+            raw.data.hex(),
+        )
+
+        # COMMAND sent TO scanner node
+        if fields.dst == SCANNER_NODE and decoded.frame_type == "COMMAND":
+            cmd = decoded.command_code
+            if cmd == 0x0601:
+                self.window.scanner_view.set_scan_state("SCANNING", True)
+                self._scanner_data_buf = bytearray()
+            elif cmd == 0x0602:
+                pass
+
+        # ACK from scanner
+        elif fields.src == SCANNER_NODE and decoded.frame_type == "ACK":
+            pass
+
+        # DATA from scanner (barcode fragments)
+        elif fields.src == SCANNER_NODE and getattr(decoded, 'subtype_label', None) == 'DATA':
+            if decoded.payload:
+                self._scanner_data_buf.extend(decoded.payload)
+
+        # DONE from scanner
+        elif fields.src == SCANNER_NODE and decoded.frame_type == "DONE":
+            cmd = decoded.command_code
+            if cmd == 0x0601:
+                if self._scanner_data_buf:
+                    try:
+                        barcode_text = self._scanner_data_buf.decode('ascii', errors='replace').strip('\x00')
+                        self.window.scanner_view.show_barcode(barcode_text)
+                        self.window.scanner_view.update_scan_stats(success=1)
+                    except Exception:
+                        self.window.scanner_view.show_barcode(self._scanner_data_buf.hex())
+                        self.window.scanner_view.update_scan_stats(success=1)
+                self.window.scanner_view.set_scan_state("DATA_READY", False)
+                self._scanner_data_buf = bytearray()
+            elif cmd == 0x0602:
+                if self._scanner_data_buf:
+                    try:
+                        barcode_text = self._scanner_data_buf.decode('ascii', errors='replace').strip('\x00')
+                        self.window.scanner_view.show_barcode(barcode_text)
+                    except Exception:
+                        self.window.scanner_view.show_barcode(self._scanner_data_buf.hex())
+                self.window.scanner_view.set_scan_state("IDLE", False)
+                self._scanner_data_buf = bytearray()
+
+        # NACK from scanner
+        elif fields.src == SCANNER_NODE and decoded.frame_type == "NACK":
+            error_code = getattr(decoded, 'error_code', None)
+            cmd = decoded.command_code
+            self.window.scanner_view.set_scan_state("ERROR", False)
+            if error_code == 0xE600:
+                self.window.scanner_view.show_barcode("NACK: NO_DATA")
+                self.window.scanner_view.update_scan_stats(error=1)
+            elif error_code == 0xE603:
+                self.window.scanner_view.show_barcode("NACK: TIMEOUT")
+                self.window.scanner_view.update_scan_stats(timeout=1)
+            elif error_code == 0xE601:
+                self.window.scanner_view.show_barcode("NACK: HARDWARE ERROR")
+                self.window.scanner_view.update_scan_stats(error=1)
+            elif error_code == 0xE602:
+                self.window.scanner_view.show_barcode("NACK: COMM ERROR")
+                self.window.scanner_view.update_scan_stats(error=1)
+            else:
+                self.window.scanner_view.show_barcode(f"NACK: 0x{error_code:04X}" if error_code else "NACK")
+                self.window.scanner_view.update_scan_stats(error=1)
+            self._scanner_data_buf = bytearray()
 
 async def main():
     app = QApplication(sys.argv)
