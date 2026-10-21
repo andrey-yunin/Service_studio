@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime
 import struct
+from typing import Awaitable, Callable
 
 from domain.adapter_models import AdapterConfig
 from domain.can_frame import RawCanFrame
@@ -26,12 +28,23 @@ ADDR_CONDUCTOR_EMULATOR = 0x10
 PRIORITY_HIGH = 0
 MSG_TYPE_COMMAND = 0
 
+# Fluidics and Sensor support their full assigned families.
+# DeviceType is still learned from F001, never inferred from these addresses.
+SEQUENTIAL_POLL_ADDRESSES = tuple(
+    base + offset for base in range(0x20, 0x91, 0x10)
+    for offset in range(16 if base in (0x30, 0x90) else 10)
+)
+SEQUENTIAL_POLL_WINDOW_MS = 25
+
 ROLE_BY_DEVICE_TYPE = {
     0x01: "Step Motors",
     0x02: "Thermo",
     0x03: "Fluidics",
     0x04: "Photometer",
     0x05: "Scanner",
+    0x06: "LLD",
+    0x07: "Heater/Cooler",
+    0x08: "Sensors",
 }
 
 
@@ -47,6 +60,12 @@ class SystemScanResult:
 class ConductorEmulatorService:
     def __init__(self, broadcast_port: SocketCanBroadcastPort | None = None):
         self.broadcast_port = broadcast_port or SocketCanBroadcastPort()
+        self._exchange_lock = asyncio.Lock()
+
+    async def _exchange(self, *args, **kwargs):
+        # DATA has no command code: locally initiated exchanges must not overlap.
+        async with self._exchange_lock:
+            return await self.broadcast_port.exchange(*args, **kwargs)
 
     async def system_scan(self, config: AdapterConfig, window_ms: int) -> SystemScanResult:
         try:
@@ -62,7 +81,7 @@ class ConductorEmulatorService:
                 is_extended_id=True,
             )
 
-            exchange = await self.broadcast_port.exchange(cfg.interface, tx_frame, window_ms)
+            exchange = await self._exchange(cfg.interface, tx_frame, window_ms)
             responders = parse_system_scan_responders(exchange.frames)
             return SystemScanResult(
                 ok=exchange.ok,
@@ -73,20 +92,92 @@ class ConductorEmulatorService:
         except Exception as exc:
             return SystemScanResult(ok=False, error=str(exc))
 
+    async def sequential_poll(
+        self,
+        config: AdapterConfig,
+        addresses: tuple[int, ...] = SEQUENTIAL_POLL_ADDRESSES,
+        per_addr_window_ms: int = SEQUENTIAL_POLL_WINDOW_MS,
+        progress: Callable[[int, int], Awaitable[None]] | None = None,
+    ) -> SystemScanResult:
+        try:
+            cfg = config.validated()
+            responders: dict[int, dict] = {}
+            all_frames: list[RawCanFrame] = []
+            failures: list[str] = []
+            done = 0
+            for addr in addresses:
+                if addr == ADDR_CONDUCTOR_EMULATOR:
+                    continue
+                done += 1
+                tx_frame = RawCanFrame(
+                    arbitration_id=build_can_id(
+                        PRIORITY_HIGH,
+                        MSG_TYPE_COMMAND,
+                        addr,
+                        ADDR_CONDUCTOR_EMULATOR,
+                    ),
+                    data=struct.pack("<H", CMD_GET_DEVICE_INFO) + bytes(6),
+                    is_extended_id=True,
+                )
+                exchange = await self._exchange(
+                    cfg.interface,
+                    tx_frame,
+                    per_addr_window_ms,
+                    stop_after_done=CMD_GET_DEVICE_INFO,
+                )
+                all_frames.extend(exchange.frames)
+                if exchange.ok:
+                    responders.update(parse_system_scan_responders(exchange.frames))
+                else:
+                    failures.append(f"0x{addr:02X}: {exchange.error}")
+                if progress is not None:
+                    await progress(done, len(responders))
+            return SystemScanResult(
+                ok=not failures,
+                responders=responders,
+                frames=tuple(all_frames),
+                error="; ".join(failures),
+            )
+        except Exception as exc:
+            return SystemScanResult(ok=False, error=str(exc))
+
+    async def send_sensor_command(self, interface, node, command, resource=0,
+                                  param=0, *, window_ms=1000, on_frame=None):
+        """Stream ordered frames onto the event loop while retaining TX ownership.
+
+        Search uses an explicit bench capture window, never the legacy 150 ms
+        command window. Window expiry does not cancel a search on the MCU.
+        """
+        from domain.sensor import sensor_request
+        try:
+            frame = RawCanFrame(
+                build_can_id(PRIORITY_HIGH, MSG_TYPE_COMMAND, node, ADDR_CONDUCTOR_EMULATOR),
+                sensor_request(node, command, resource, param))
+            options = {"stop_after_done": command}
+            if on_frame is not None:
+                loop = asyncio.get_running_loop()
+                options["on_frame"] = lambda raw: loop.call_soon_threadsafe(on_frame, raw)
+            return await self._exchange(interface, frame, window_ms, **options)
+        except Exception as exc:
+            return BroadcastExchangeResult(False, error=str(exc))
+
     async def send_command(
-        self, interface: str, node_id: int, cmd_code: int, channel: int, param: int
+        self, interface: str, node_id: int, cmd_code: int, channel: int, param: int,
+        *, window_ms: int = 150, complete_response: bool = False
     ) -> BroadcastExchangeResult:
         try:
             # Payload: [0-1] CMD (LE), [2] CH, [3-6] PARAM (LE), [7] RSV
             payload = bytearray(8)
             payload[0] = cmd_code & 0xFF
             payload[1] = (cmd_code >> 8) & 0xFF
-            payload[2] = channel
+            payload[2] = param if cmd_code == 0xF005 else channel
             payload[3] = param & 0xFF
             payload[4] = (param >> 8) & 0xFF
             payload[5] = (param >> 16) & 0xFF
             payload[6] = (param >> 24) & 0xFF
             payload[7] = 0x00
+            if cmd_code == 0xF005:
+                payload[3:7] = bytes(4)
 
             tx_frame = RawCanFrame(
                 arbitration_id=build_can_id(
@@ -99,8 +190,10 @@ class ConductorEmulatorService:
                 is_extended_id=True,
             )
 
-            # Wait 150ms for ACK response from the pump board
-            exchange = await self.broadcast_port.exchange(interface, tx_frame, 150)
+            # Capture the immediate executor response; transport success alone
+            # does not establish DONE or a valid domain status.
+            options = {"stop_after_done": cmd_code} if complete_response else {}
+            exchange = await self._exchange(interface, tx_frame, window_ms, **options)
             return BroadcastExchangeResult(
                 ok=exchange.ok,
                 frames=exchange.frames,
@@ -177,6 +270,38 @@ def parse_system_scan_responders(frames: tuple[RawCanFrame, ...]) -> dict[int, d
                 timestamp=raw.timestamp,
             )
 
+    # Thermo now fragments F001 explicitly; do not accept incomplete identity.
+    from domain.thermo import parse_thermo_exchange
+    from domain.fluidics import parse_fluidics_service
+    from domain.sensor import SensorTransaction
+    for node, info in responders.items():
+        if info.get("type_id") == 0x08:
+            if not 0x90 <= node <= 0x9F:
+                info.update(type_id=None, role=NO_LOCAL_LABEL, channels=NOT_DECODED,
+                            fw_version=NOT_DECODED, status="Sensor address outside assigned family")
+                continue
+            result = SensorTransaction(node, CMD_GET_DEVICE_INFO)
+            for raw in frames:
+                result.feed(raw)
+            if result.ok:
+                info.update(result.identity)
+            else:
+                info.update(type_id=None, role=NO_LOCAL_LABEL,
+                            channels=NOT_DECODED, fw_version=NOT_DECODED,
+                            status=result.error or "Incomplete Sensor F001 response")
+        if info.get("type_id") in (0x02, 0x03):
+            result = (parse_fluidics_service(frames, node, CMD_GET_DEVICE_INFO)
+                      if info["type_id"] == 0x03 else
+                      parse_thermo_exchange(frames, node, CMD_GET_DEVICE_INFO, 0))
+            if result.ok:
+                info["uid"] = result.uid.hex().upper()
+            else:
+                info["status"] = result.message
+                info["channels"] = NOT_DECODED
+                info["fw_version"] = NOT_DECODED
+                if info["type_id"] == 0x03:
+                    info["type_id"] = None
+                    info["role"] = NO_LOCAL_LABEL
     return dict(sorted(responders.items()))
 
 

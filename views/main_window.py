@@ -10,8 +10,9 @@ from views.log_console import LogConsole
 from views.can_workbench_view import CanWorkbenchView
 from views.conductor_emulator_view import ConductorEmulatorView
 from views.host_emulator_view import HostEmulatorView
+from views.sensor_view import SensorView
 from views.participant_views import (
-    FluidicsView, PhotometerView, ScannerView, StepMotorsView, ThermoParticipantView,
+    FluidicsView, HeaterCoolerView, LldView, PhotometerView, ScannerView, StepMotorsView, ThermoParticipantView,
 )
 
 
@@ -21,6 +22,9 @@ PARTICIPANT_BY_DEVICE_TYPE = {
     0x03: "fluidics",
     0x04: "photometer",
     0x05: "scanner",
+    0x06: "lld",
+    0x07: "heater_cooler",
+    0x08: "sensors",
 }
 
 
@@ -51,12 +55,18 @@ class MainWindow(QMainWindow):
         self.fluidics_view = FluidicsView()
         self.photometer_view = PhotometerView()
         self.scanner_view = ScannerView()
+        self.lld_view = LldView()
+        self.heater_cooler_view = HeaterCoolerView()
+        self.sensor_view = SensorView()
         self.participant_views = {
             "thermo": self.thermo_view,
             "step_motors": self.step_motors_view,
             "fluidics": self.fluidics_view,
             "photometer": self.photometer_view,
             "scanner": self.scanner_view,
+            "lld": self.lld_view,
+            "heater_cooler": self.heater_cooler_view,
+            "sensors": self.sensor_view,
         }
         self.participant_tab_indexes = {}
         
@@ -68,6 +78,9 @@ class MainWindow(QMainWindow):
         self._add_participant_tab("fluidics", self.fluidics_view, "Fluidics")
         self._add_participant_tab("photometer", self.photometer_view, "Photometer")
         self._add_participant_tab("scanner", self.scanner_view, "Scanner")
+        self._add_participant_tab("lld", self.lld_view, "LLD")
+        self._add_participant_tab("heater_cooler", self.heater_cooler_view, "Heater/Cooler")
+        self._add_participant_tab("sensors", self.sensor_view, "Sensors")
         
         self.h_splitter.addWidget(self.tabs)
         self.h_splitter.setStretchFactor(1, 4)

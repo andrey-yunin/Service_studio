@@ -4,6 +4,16 @@ from typing import Dict
 
 
 MOCK_EXECUTORS: dict[int, dict] = {
+    0x80: {
+        "addr": 0x80,
+        "type_id": 0x07,
+        "role": "Heater/Cooler",
+        "fw_version": "1.0",
+        "channels": 4,
+        "status": "Online",
+        "uid": "HEATER-COOLER-MOCK-UID",
+        "last_seen": "mock",
+    },
     0x20: {
         "addr": 0x20,
         "type_id": 0x01,
@@ -42,6 +52,16 @@ MOCK_EXECUTORS: dict[int, dict] = {
         "channels": 8,
         "status": "Online",
         "uid": "PHOTOMETER-MOCK-UID",
+        "last_seen": "mock",
+    },
+    0x70: {
+        "addr": 0x70,
+        "type_id": 0x06,
+        "role": "LLD",
+        "fw_version": "1.0",
+        "channels": 1,
+        "status": "Online",
+        "uid": "LLD-MOCK-UID",
         "last_seen": "mock",
     },
 }

@@ -1,9 +1,11 @@
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QApplication,
     QFormLayout,
     QGridLayout,
     QGroupBox,
     QLabel,
+    QMenu,
     QProgressBar,
     QVBoxLayout,
     QHBoxLayout,
@@ -15,7 +17,8 @@ from PySide6.QtWidgets import (
     QTextEdit,
 )
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QFont, QColor, QAction, QKeySequence
+from domain.heater_cooler import CHANNEL_NAMES, STATE_NAMES, HeaterStatus
 
 
 class ParticipantView(QWidget):
@@ -34,8 +37,19 @@ class ParticipantView(QWidget):
 
     def _build_ui(self):
         main_layout = QHBoxLayout(self)
-        
+
         left_layout = QVBoxLayout()
+        left_layout.addWidget(self._build_identity_group())
+        left_layout.addWidget(self._build_channel_group())
+        left_layout.addStretch()
+
+        right_layout = QVBoxLayout()
+        right_layout.addWidget(self._build_stats_group())
+
+        main_layout.addLayout(left_layout, stretch=2)
+        main_layout.addLayout(right_layout, stretch=1)
+
+    def _build_identity_group(self) -> QGroupBox:
         identity = QGroupBox("Identity")
         identity_layout = QFormLayout(identity)
         self.online_label = QLabel()
@@ -48,8 +62,9 @@ class ParticipantView(QWidget):
         identity_layout.addRow("Firmware", self.fw_label)
         self.channels_label = QLabel("------")
         identity_layout.addRow("Channels", self.channels_label)
-        left_layout.addWidget(identity)
+        return identity
 
+    def _build_channel_group(self) -> QGroupBox:
         channel_group = QGroupBox("Channel State")
         channel_layout = QGridLayout(channel_group)
         self.channel_cells = []
@@ -57,23 +72,19 @@ class ParticipantView(QWidget):
             cell = ChannelCell(label)
             channel_layout.addWidget(cell, index // 4, index % 4)
             self.channel_cells.append(cell)
-        left_layout.addWidget(channel_group)
-        left_layout.addStretch()
-        
-        right_layout = QVBoxLayout()
+        return channel_group
+
+    def _build_stats_group(self) -> QGroupBox:
         stats_group = QGroupBox("Health Statistics")
         stats_layout = QVBoxLayout(stats_group)
-        
+
         self.stats_table = QTableWidget()
         self.stats_table.setColumnCount(2)
         self.stats_table.setHorizontalHeaderLabels(["Metric Name", "Value"])
         self.stats_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         stats_layout.addWidget(self.stats_table)
-        
-        right_layout.addWidget(stats_group)
-        
-        main_layout.addLayout(left_layout, stretch=2)
-        main_layout.addLayout(right_layout, stretch=1)
+
+        return stats_group
         
     def update_stats(self, metric_name: str, value: int):
         for row in range(self.stats_table.rowCount()):
@@ -137,16 +148,213 @@ class ChannelCell(QGroupBox):
 
 
 class ThermoParticipantView(ParticipantView):
+    TEMP_OK_COLOR = "#1F8F3A"
+    TEMP_EMPTY_COLOR = "#777777"
+    TEMP_ERR_COLOR = "#B42318"
+
     def __init__(self):
+        self._map_widgets = {}
+        self._roms = [None] * 8
         super().__init__("Thermo", 0x40, 0x02, [f"Sensor {index}" for index in range(8)])
 
+    def _build_ui(self):
+        main_layout = QHBoxLayout(self)
+
+        left_layout = QVBoxLayout()
+        left_layout.addWidget(self._build_identity_group())
+        left_layout.addWidget(self._build_onewire_group())
+        left_layout.addWidget(self._build_channels_table())
+        left_layout.addStretch()
+
+        right_layout = QVBoxLayout()
+        right_layout.addWidget(self._build_stats_group())
+
+        main_layout.addLayout(left_layout, stretch=2)
+        main_layout.addLayout(right_layout, stretch=1)
+
+    def _build_onewire_group(self) -> QGroupBox:
+        group = QGroupBox("1-Wire Bus")
+        layout = QVBoxLayout(group)
+
+        self.scan_count_label = QLabel("not scanned")
+        self.scan_count_label.setAlignment(Qt.AlignCenter)
+        self.scan_count_label.setStyleSheet("font-weight: bold;")
+        layout.addWidget(self.scan_count_label)
+        return group
+
+    def _build_channels_table(self) -> QGroupBox:
+        group = QGroupBox("Sensor Channels")
+        layout = QVBoxLayout(group)
+        table = QTableWidget(0, 2)
+        table.setHorizontalHeaderLabels(["Channel", "ROM / Temperature"])
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        table.setEditTriggers(QTableWidget.NoEditTriggers)
+        table.verticalHeader().setVisible(False)
+        for ch in range(8):
+            table.insertRow(ch)
+            ch_item = QTableWidgetItem(str(ch))
+            ch_item.setForeground(Qt.gray)
+            table.setItem(ch, 0, ch_item)
+            cell_item = QTableWidgetItem("--")
+            cell_item.setForeground(Qt.gray)
+            table.setItem(ch, 1, cell_item)
+            self._map_widgets[ch] = cell_item
+        self._channels_table = table
+        self._install_table_copy(table)
+        layout.addWidget(table)
+        self.last_response_label = QLabel("No temperature exchange yet")
+        self.last_response_label.setWordWrap(True)
+        layout.addWidget(self.last_response_label)
+        return group
+
+    def _install_table_copy(self, table: QTableWidget):
+        copy_menu_copy = QAction("Copy Table", table)
+        copy_menu_copy.setShortcut(QKeySequence.Copy)
+        copy_menu_copy.triggered.connect(lambda: self._copy_table(table))
+        table.addAction(copy_menu_copy)
+        table.setContextMenuPolicy(Qt.CustomContextMenu)
+        table.customContextMenuRequested.connect(
+            lambda pos: self._show_table_copy_menu(table, pos)
+        )
+
+    def _show_table_copy_menu(self, table: QTableWidget, pos):
+        menu = QMenu(table)
+        copy_selected = menu.addAction("Copy Selected")
+        copy_selected.triggered.connect(lambda: self._copy_table(table, selected_only=True))
+        menu.addSeparator()
+        copy_all = menu.addAction("Copy Table")
+        copy_all.triggered.connect(lambda: self._copy_table(table))
+        menu.exec(table.viewport().mapToGlobal(pos))
+
+    @staticmethod
+    def _copy_table(table: QTableWidget, selected_only: bool = False):
+        lines = []
+        if selected_only and table.selectedItems():
+            rows: dict[int, dict[int, str]] = {}
+            for item in table.selectedItems():
+                rows.setdefault(item.row(), {})[item.column()] = item.text()
+            for row in sorted(rows):
+                col = rows[row]
+                lines.append(f"{col.get(0, '')}\t{col.get(1, '')}")
+        else:
+            for row in range(table.rowCount()):
+                col0 = table.item(row, 0)
+                col1 = table.item(row, 1)
+                lines.append(
+                    f"{col0.text() if col0 else ''}\t{col1.text() if col1 else ''}"
+                )
+        QApplication.clipboard().setText("\n".join(lines))
+
+    def set_scan_count(self, count):
+        if count is None:
+            self.scan_count_label.setText("not scanned")
+            self.scan_count_label.setStyleSheet("font-weight: bold; color: #777777;")
+            return
+        self.scan_count_label.setText(f"{count} sensor(s) on the bus")
+        self.scan_count_label.setStyleSheet(
+            f"font-weight: bold; color: {self.TEMP_OK_COLOR if count > 0 else self.TEMP_EMPTY_COLOR};"
+        )
+
+    def set_channel_rom(self, channel: int, rom_hex):
+        if not 0 <= channel < 8:
+            return
+        self._roms[channel] = rom_hex
+        item = self._map_widgets[channel]
+        if rom_hex:
+            item.setText(rom_hex)
+            item.setForeground(Qt.black)
+        else:
+            item.setText("--")
+            item.setForeground(Qt.gray)
+
+    def set_channel_unmapped(self, channel: int):
+        if not 0 <= channel < 8:
+            return
+        self._roms[channel] = None
+        item = self._map_widgets[channel]
+        item.setText("not mapped")
+        item.setForeground(QColor(self.TEMP_EMPTY_COLOR))
+
+    @staticmethod
+    def _rom_prefix(rom_hex):
+        return f"{rom_hex}  " if rom_hex else ""
+
+    def set_temp(self, channel: int, value):
+        if not 0 <= channel < 8:
+            return
+        item = self._map_widgets[channel]
+        prefix = self._rom_prefix(self._roms[channel])
+        if value is None:
+            item.setText(f"{prefix}--")
+            item.setForeground(Qt.gray)
+            return
+        item.setText(f"{prefix}{value:.1f} C")
+        item.setForeground(QColor(self.TEMP_OK_COLOR))
+
     def update_temps(self, temps: list):
-        for index, temp in enumerate(temps):
-            if index >= len(self.channel_cells):
-                break
-            cell = self.channel_cells[index]
-            cell.state_label.setText(f"{temp:.1f} C")
-            cell.level.setValue(max(0, min(100, int(temp))))
+        for channel, value in enumerate(temps):
+            self.set_temp(channel, value)
+
+    def set_channel_failure(self, channel: int):
+        if not 0 <= channel < 8:
+            return
+        item = self._map_widgets[channel]
+        item.setText(f"{self._rom_prefix(self._roms[channel])}NACK / no data")
+        item.setForeground(QColor(self.TEMP_ERR_COLOR))
+
+    def apply_exchange(self, command, channel, outcome):
+        """Publish a complete exchange; omitted channels must lose their green value."""
+        if command == 0x9010:
+            for ch in range(8):
+                if outcome.ok and ch in outcome.temperatures:
+                    self.set_temp(ch, outcome.temperatures[ch])
+                else:
+                    self.set_channel_failure(ch)
+                    self._map_widgets[ch].setText(
+                        f"{self._rom_prefix(self._roms[ch])}"
+                        + ("not returned" if outcome.ok else outcome.message))
+                    if outcome.ok:
+                        self._map_widgets[ch].setForeground(QColor(self.TEMP_EMPTY_COLOR))
+        elif command == 0x9011:
+            if outcome.ok:
+                self.set_temp(channel, outcome.temperatures[channel])
+            elif outcome.error_code == 0xE401:
+                self.set_channel_unmapped(channel)
+            else:
+                self.set_channel_failure(channel)
+        elif command == 0xF104:
+            if outcome.ok:
+                self.set_channel_rom(channel, outcome.serial.hex().upper())
+            elif outcome.error_code == 0xE401:
+                self.set_channel_unmapped(channel)
+        elif command == 0xF101 and outcome.ok:
+            self.set_scan_count(outcome.scan_count)
+        elif command == 0xF105 and outcome.ok:
+            self.set_temp(channel, None)
+            self._roms[channel] = None
+            self._map_widgets[channel].setText("map changed; read F104 / new measurement")
+        elif command in (0xF002, 0xF006) and outcome.ok:
+            for ch in range(8):
+                self.set_temp(ch, None)
+                if command == 0xF006:
+                    self.set_channel_unmapped(ch)
+        elif command == 0xF007 and outcome.ok:
+            from views.conductor_emulator_view import METRIC_NAMES
+            for metric, value in outcome.metrics:
+                self.update_stats(METRIC_NAMES.get(metric, str(metric)), value)
+
+        if command in (0x9010, 0x9011):
+            from datetime import datetime
+            self.last_response_label.setText(
+                f"Last temperature exchange: {datetime.now().strftime('%H:%M:%S')} — "
+                f"{outcome.message}. Displayed values are last replies, not live measurements.")
+
+    def clear_identity(self):
+        super().clear_identity()
+        self.set_scan_count(None)
+        self.last_response_label.setText("No temperature exchange yet")
+        for ch in range(8):
+            self.set_channel_rom(ch, None)
 
 
 class StepMotorsView(ParticipantView):
@@ -158,6 +366,27 @@ class FluidicsView(ParticipantView):
     def __init__(self):
         labels = [f"Pump {index}" for index in range(13)] + [f"Valve {index}" for index in range(3)]
         super().__init__("Fluidics", 0x30, 0x03, labels)
+
+    def _build_channel_group(self):
+        group = super()._build_channel_group()
+        note = QLabel("Last command replies, not live output telemetry. START/OPEN may "
+                      "auto-off without another DONE. Verify physical outputs on the bench.")
+        note.setWordWrap(True)
+        group.layout().addWidget(note, 4, 0, 1, 4)
+        self.exchange_label = QLabel("No Fluidics command reply yet")
+        self.exchange_label.setWordWrap(True)
+        group.layout().addWidget(self.exchange_label, 5, 0, 1, 4)
+        return group
+
+    def invalidate_channels(self, reason):
+        for channel in range(len(self.channel_cells)):
+            self.update_channel_state(channel, False, f"State unknown: {reason}")
+
+    def update_identity(self, info):
+        if info.get("addr") != self.current_node_id:
+            self.invalidate_channels("NodeID changed")
+            self.stats_table.setRowCount(0)
+        super().update_identity(info)
 
     def update_channel_state(self, channel: int, active: bool, text: str):
         if 0 <= channel < len(self.channel_cells):
@@ -174,11 +403,50 @@ class FluidicsView(ParticipantView):
 
     def clear_identity(self):
         super().clear_identity()
+        self.exchange_label.setText("No Fluidics command reply yet")
         for cell in self.channel_cells:
             cell.state_label.setText("not scanned")
             cell.state_label.setStyleSheet("")
             cell.level.setValue(0)
             cell.level.setStyleSheet("")
+
+
+class HeaterCoolerView(ParticipantView):
+    """Last confirmed per-channel status; commands never fabricate output state."""
+
+    def __init__(self):
+        super().__init__("Heater/Cooler", 0x80, 0x07, list(CHANNEL_NAMES))
+
+    def update_status(self, status: HeaterStatus):
+        cell = self.channel_cells[status.channel]
+        feedback = "unavailable" if status.feedback_mv is None else f"{status.feedback_mv} mV"
+        output = ("ON" if status.duty == 100 else "OFF") if status.channel in (0, 3) else f"{status.duty}%"
+        cell.state_label.setText(
+            f"{STATE_NAMES[status.state]}\nOutput: {output}\n"
+            f"Feedback: {feedback}\nFault: {status.fault_text}\nLast GET_STATUS"
+        )
+        color = "#B42318" if status.faults else "#1F8F3A" if status.state == 1 else "#777777"
+        cell.state_label.setStyleSheet(f"color: {color};")
+        cell.level.setValue(status.duty)
+
+    def invalidate_status(self, channel=None, reason="not read"):
+        channels = range(4) if channel is None else (channel,)
+        for index in channels:
+            cell = self.channel_cells[index]
+            cell.state_label.setText(f"Status unknown\n{reason}")
+            cell.state_label.setStyleSheet("color: #777777;")
+            cell.level.setValue(0)
+
+    def update_identity(self, info):
+        if info.get("addr") != self.current_node_id:
+            self.invalidate_status()
+            self.stats_table.setRowCount(0)
+        super().update_identity(info)
+
+    def clear_identity(self):
+        super().clear_identity()
+        self.invalidate_status()
+        self.stats_table.setRowCount(0)
 
 
 class PhotometerView(ParticipantView):
@@ -255,3 +523,83 @@ class ScannerView(ParticipantView):
         if error:
             cur = int(self.scan_error_label.text())
             self.scan_error_label.setText(str(cur + error))
+
+
+LLD_STATE_NAMES = {
+    0: "IDLE",
+    1: "ARMED",
+    2: "TRIGGERED",
+    3: "ERROR",
+}
+
+
+class LldView(ParticipantView):
+    def __init__(self):
+        self.state_label = QLabel("IDLE")
+        self.f1_label = QLabel("0 Hz")
+        self.f2_label = QLabel("0 Hz")
+        self.f_diff_label = QLabel("0 Hz")
+        self.baseline_label = QLabel("0 Hz")
+        self.touch_count_label = QLabel("0")
+        super().__init__("LLD", 0x70, 0x06, ["Sensor"])
+        self._build_lld_ui()
+
+    def _build_lld_ui(self):
+        group = QGroupBox("LLD State")
+        layout = QVBoxLayout(group)
+
+        self.state_label.setAlignment(Qt.AlignCenter)
+        self.state_label.setStyleSheet(
+            "font-size: 14px; font-weight: bold; padding: 6px;"
+            "border: 1px solid #D0D5DD; border-radius: 4px;"
+        )
+        layout.addWidget(self.state_label)
+
+        form = QFormLayout()
+        form.addRow("F1 (игла)", self.f1_label)
+        form.addRow("F2 (опора)", self.f2_label)
+        form.addRow("F_diff", self.f_diff_label)
+        form.addRow("Baseline", self.baseline_label)
+        form.addRow("Touch events", self.touch_count_label)
+        layout.addLayout(form)
+
+        self.layout().addWidget(group)
+
+    def set_lld_state(self, state_text: str, is_active: bool = False):
+        self.state_label.setText(state_text)
+        color = "#1F8F3A" if is_active else "#777777"
+        self.state_label.setStyleSheet(
+            f"font-size: 14px; font-weight: bold; padding: 6px;"
+            f"color: {color};"
+            f"border: 1px solid #D0D5DD; border-radius: 4px;"
+        )
+
+    def set_lld_state_from_int(self, state: int):
+        name = LLD_STATE_NAMES.get(state, "UNKNOWN")
+        self.set_lld_state(name, is_active=(state in (1, 2)))
+
+    def update_f1(self, value_hz: int):
+        self.f1_label.setText(f"{value_hz} Hz")
+
+    def update_f2(self, value_hz: int):
+        self.f2_label.setText(f"{value_hz} Hz")
+
+    def update_f_diff(self, value_hz: int):
+        self.f_diff_label.setText(f"{value_hz} Hz")
+
+    def update_baseline(self, value_hz: int):
+        self.baseline_label.setText(f"{value_hz} Hz")
+
+    def show_touch_event(self, f_diff_hz: int):
+        self.touch_count_label.setText(str(int(self.touch_count_label.text()) + 1))
+        self.f_diff_label.setText(f"{f_diff_hz} Hz")
+        self.set_lld_state("TRIGGERED", False)
+
+    def clear_identity(self):
+        super().clear_identity()
+        self.set_lld_state("IDLE", False)
+        self.update_f1(0)
+        self.update_f2(0)
+        self.update_f_diff(0)
+        self.update_baseline(0)
+        self.touch_count_label.setText("0")

@@ -41,6 +41,11 @@ Service Studio - инженерный инструмент DDS-240.
 
 ## Important Rules
 
+- **Начать с [обязательного правила эмуляции реальной DDS-240](SERVICE_INFRASTRUCTURE_CONCEPT.md#ecosystem-emulation-rule).**
+  В системе управляет Дирижёр; эмулятор воспроизводит его поведение по
+  контрактам и реальному коду. Команды — в Conductor Emulator, вкладки
+  исполнителей — наблюдение и проверка результатов. Собственные политики
+  Studio не вводятся; общие слои для всех исполнителей едины.
 - `NodeID != DeviceType`.
 - Inventory/status fields are protocol-derived; unknown fields stay
   placeholders, not local guesses.

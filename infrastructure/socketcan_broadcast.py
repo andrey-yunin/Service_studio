@@ -6,6 +6,7 @@ import select
 import socket
 import struct
 import time
+from typing import Callable
 
 from domain.can_frame import FrameDirection, RawCanFrame
 
@@ -28,10 +29,26 @@ class SocketCanBroadcastPort:
     def __init__(self, send_timeout_s: float = 0.2):
         self.send_timeout_s = send_timeout_s
 
-    async def exchange(self, interface: str, tx_frame: RawCanFrame, window_ms: int) -> BroadcastExchangeResult:
-        return await asyncio.to_thread(self._exchange_sync, interface, tx_frame, window_ms)
+    async def exchange(
+        self,
+        interface: str,
+        tx_frame: RawCanFrame,
+        window_ms: int,
+        stop_after_done: int | None = None,
+        on_frame: Callable[[RawCanFrame], None] | None = None,
+    ) -> BroadcastExchangeResult:
+        return await asyncio.to_thread(
+            self._exchange_sync, interface, tx_frame, window_ms, stop_after_done, on_frame
+        )
 
-    def _exchange_sync(self, interface: str, tx_frame: RawCanFrame, window_ms: int) -> BroadcastExchangeResult:
+    def _exchange_sync(
+        self,
+        interface: str,
+        tx_frame: RawCanFrame,
+        window_ms: int,
+        stop_after_done: int | None = None,
+        on_frame: Callable[[RawCanFrame], None] | None = None,
+    ) -> BroadcastExchangeResult:
         sock: socket.socket | None = None
         try:
             sock = socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
@@ -50,6 +67,8 @@ class SocketCanBroadcastPort:
             sock.settimeout(self.send_timeout_s)
             sock.send(_pack_can_frame(stamped_tx))
             frames.append(stamped_tx)
+            if on_frame is not None:
+                on_frame(stamped_tx)
 
             sock.setblocking(False)
             deadline = time.monotonic() + max(window_ms, 0) / 1000.0
@@ -63,7 +82,13 @@ class SocketCanBroadcastPort:
                 raw_frame = sock.recv(CAN_MTU)
                 if len(raw_frame) < CAN_MTU:
                     continue
-                frames.append(_unpack_can_frame(raw_frame, interface))
+                received = _unpack_can_frame(raw_frame, interface)
+                frames.append(received)
+                if on_frame is not None:
+                    on_frame(received)
+                if stop_after_done is not None and _is_terminal_for(
+                        received, stop_after_done, tx_frame):
+                    break
         except Exception as exc:
             return BroadcastExchangeResult(ok=False, frames=tuple(frames), error=str(exc))
         finally:
@@ -101,3 +126,30 @@ def _unpack_can_frame(frame: bytes, default_channel: str) -> RawCanFrame:
         is_extended_id=is_extended_id,
         direction=FrameDirection.RX,
     )
+
+
+def _is_done_for(frame: RawCanFrame, command: int) -> bool:
+    if not frame.is_extended_id or len(frame.data) < 3:
+        return False
+    if (frame.arbitration_id >> 24) & 0x03 != 0x03:  # DATA_DONE_LOG
+        return False
+    if frame.data[0] != 0x01:  # DONE
+        return False
+    return int.from_bytes(frame.data[1:3], "little") == command
+
+
+def _is_terminal_for(frame: RawCanFrame, command: int, request: RawCanFrame) -> bool:
+    """A different board's DONE must not terminate a directed exchange."""
+    if not frame.is_extended_id or frame.dlc != 8:
+        return False
+    src = (frame.arbitration_id >> 8) & 0xFF
+    dst = (frame.arbitration_id >> 16) & 0xFF
+    request_dst = (request.arbitration_id >> 16) & 0xFF
+    request_src = (request.arbitration_id >> 8) & 0xFF
+    kind = (frame.arbitration_id >> 24) & 3
+    if dst != request_src:
+        return False
+    if kind == 2:  # NACK terminates without DONE.
+        return src == request_dst and int.from_bytes(frame.data[:2], "little") == command
+    reply_src = request.data[2] if command == 0xF005 else request_dst
+    return src == reply_src and _is_done_for(frame, command)
