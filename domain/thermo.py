@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 import struct
 
+from domain.common_services import SERVICES, parse_service_exchange
 from domain.can_frame import RawCanFrame
 from domain.dds240_decoder import decode_frame
 
@@ -56,6 +57,7 @@ class ThermoExchange:
     error_code: int | None = None
     ack_ms: float | None = None
     done_ms: float | None = None
+    identity: dict | None = None
 
 
 def parse_thermo_exchange(
@@ -65,23 +67,19 @@ def parse_thermo_exchange(
     channel: int,
     param: int = 0,
 ) -> ThermoExchange:
+    if command in SERVICES:
+        result = parse_service_exchange(frames, node_id, command, param, device_type=2, channels=8)
+        return ThermoExchange(result.ok, result.message, uid=result.uid, identity=result.identity, metrics=result.metrics,
+                              error_code=result.error_code, ack_ms=result.ack_ms,
+                              done_ms=result.done_ms)
     ack = done = False
-    chunks = []
     temperatures = {}
-    metrics = {}
-    serial = uid = count = None
+    serial = count = None
     ack_ms = done_ms = None
     tx_time = None
-    reply_node = param if command == 0xF005 else node_id
-    selector = (
-        0xFF
-        if command == 0x9010
-        else (
-            param
-            if command == 0xF005
-            else channel if command in (0x9011, 0xF102, 0xF103, 0xF104, 0xF105) else 0
-        )
-    )
+    reply_node = node_id
+    selector = (0xFF if command == 0x9010 else
+                channel if command in (0x9011, 0xF102, 0xF103, 0xF104, 0xF105) else 0)
 
     def fail(message, code=None):
         return ThermoExchange(False, message, error_code=code, ack_ms=ack_ms)
@@ -120,40 +118,28 @@ def parse_thermo_exchange(
                 return fail("DATA without matching ACK")
             payload = decoded.payload
             sequence = decoded.sequence
-            if command in (0xF001, 0xF004):
-                sequences = (0, 1, 0x82) if command == 0xF001 else (0, 0x81)
-                if len(chunks) >= len(sequences) or sequence != sequences[len(chunks)]:
-                    return fail("Invalid UID fragment sequence")
-                chunks.append(payload)
+            if sequence != 0x80:
+                return fail("Expected standalone DATA with sequence 80")
+            if command in (0xF102, 0xF104):
+                if serial is not None:
+                    return fail("Duplicate compact ID DATA")
+                serial = payload
+            elif command == 0xF101:
+                if count is not None or payload[0] > 8 or any(payload[1:]):
+                    return fail("Invalid scan DATA")
+                count = payload[0]
+            elif command in (0x9010, 0x9011):
+                ch = payload[0] if command == 0x9010 else channel
+                offset = 1 if command == 0x9010 else 0
+                if (
+                    ch not in range(8)
+                    or ch in temperatures
+                    or any(payload[offset + 2 :])
+                ):
+                    return fail("Invalid or duplicate temperature channel")
+                temperatures[ch] = struct.unpack_from("<h", payload, offset)[0] / 10
             else:
-                if sequence != 0x80:
-                    return fail("Expected standalone DATA with sequence 80")
-                chunks.append(payload)
-                if command in (0xF102, 0xF104):
-                    if serial is not None:
-                        return fail("Duplicate compact ID DATA")
-                    serial = payload
-                elif command == 0xF101:
-                    if count is not None or payload[0] > 8 or any(payload[1:]):
-                        return fail("Invalid scan DATA")
-                    count = payload[0]
-                elif command in (0x9010, 0x9011):
-                    ch = payload[0] if command == 0x9010 else channel
-                    offset = 1 if command == 0x9010 else 0
-                    if (
-                        ch not in range(8)
-                        or ch in temperatures
-                        or any(payload[offset + 2 :])
-                    ):
-                        return fail("Invalid or duplicate temperature channel")
-                    temperatures[ch] = struct.unpack_from("<h", payload, offset)[0] / 10
-                elif command == 0xF007:
-                    metric, value = struct.unpack("<HI", payload)
-                    if metric not in range(1, 19) or metric in metrics:
-                        return fail("Invalid or duplicate metric")
-                    metrics[metric] = value
-                else:
-                    return fail("Unexpected DATA for command")
+                return fail("Unexpected DATA for command")
         elif kind == "DONE":
             expected = count if command == 0xF101 else selector
             if not ack or f.src != reply_node or decoded.payload[0] != expected:
@@ -168,26 +154,14 @@ def parse_thermo_exchange(
         return fail("DONE without temperature DATA")
     if command in (0xF102, 0xF104) and serial is None:
         return fail("DONE without compact ID DATA")
-    if command == 0xF007 and len(metrics) != 18:
-        return fail("Incomplete F007: expected all 18 metrics")
-    if command in (0xF001, 0xF004):
-        if len(chunks) != (3 if command == 0xF001 else 2):
-            return fail("Incomplete UID fragments")
-        blob = b"".join(chunks)
-        if command == 0xF001:
-            if blob[0] != 2 or blob[3] != 8 or any(blob[16:]):
-                return fail("Invalid Thermo identity")
-            uid = blob[4:16]
-        else:
-            uid = blob
     return ThermoExchange(
         True,
         "DONE",
         temperatures,
         serial,
         count,
-        tuple(metrics.items()),
-        uid,
+        (),
+        None,
         ack_ms=ack_ms,
         done_ms=done_ms,
     )

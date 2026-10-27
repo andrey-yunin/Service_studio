@@ -20,6 +20,8 @@ from domain.dds240_decoder import (
     parse_can_id,
 )
 from infrastructure.socketcan_broadcast import SocketCanBroadcastPort, BroadcastExchangeResult
+from domain.executor_profiles import EXECUTOR_PROFILES
+from domain.motion import MOTION_COMMANDS, motion_request
 
 
 CMD_GET_DEVICE_INFO = 0xF001
@@ -28,24 +30,13 @@ ADDR_CONDUCTOR_EMULATOR = 0x10
 PRIORITY_HIGH = 0
 MSG_TYPE_COMMAND = 0
 
-# Fluidics and Sensor support their full assigned families.
-# DeviceType is still learned from F001, never inferred from these addresses.
+# Sweep every allocated instance; DeviceType still comes from validated F001.
 SEQUENTIAL_POLL_ADDRESSES = tuple(
-    base + offset for base in range(0x20, 0x91, 0x10)
-    for offset in range(16 if base in (0x30, 0x90) else 10)
+    base + offset for base in range(0x20, 0x91, 0x10) for offset in range(16)
 )
 SEQUENTIAL_POLL_WINDOW_MS = 25
 
-ROLE_BY_DEVICE_TYPE = {
-    0x01: "Step Motors",
-    0x02: "Thermo",
-    0x03: "Fluidics",
-    0x04: "Photometer",
-    0x05: "Scanner",
-    0x06: "LLD",
-    0x07: "Heater/Cooler",
-    0x08: "Sensors",
-}
+ROLE_BY_DEVICE_TYPE = {key: profile.role for key, profile in EXECUTOR_PROFILES.items()}
 
 
 
@@ -163,7 +154,8 @@ class ConductorEmulatorService:
 
     async def send_command(
         self, interface: str, node_id: int, cmd_code: int, channel: int, param: int,
-        *, window_ms: int = 150, complete_response: bool = False
+        *, window_ms: int = 150, complete_response: bool = False,
+        motion_speed: int | None = None,
     ) -> BroadcastExchangeResult:
         try:
             # Payload: [0-1] CMD (LE), [2] CH, [3-6] PARAM (LE), [7] RSV
@@ -178,6 +170,25 @@ class ConductorEmulatorService:
             payload[7] = 0x00
             if cmd_code == 0xF005:
                 payload[3:7] = bytes(4)
+            if cmd_code == 0xF020:
+                if channel != 0 or param != 0:
+                    raise ValueError("GET_DIAG_CAPS has no parameters")
+                payload = struct.pack("<H", cmd_code) + bytes(6)
+            elif cmd_code == 0xF021:
+                if channel != 0 or not isinstance(param, int) or not 0 <= param <= 0xFFFFFF:
+                    raise ValueError("GET_DIAG_BLOCK requires block16/index8 and zero flags")
+                payload = struct.pack("<HHB3x", cmd_code, param & 0xFFFF, param >> 16)
+            if cmd_code in (0x0603, 0x0604):
+                if channel or param:
+                    raise ValueError("Scanner revision/BEEP has no parameters")
+                payload[2:8] = bytes(6)
+            if cmd_code == 0x0601:
+                # Scanner timeout is uint16 at bytes 2..3, not generic param3..6.
+                if not 0 <= param <= 65535:
+                    raise ValueError("Scanner timeout must fit uint16 seconds")
+                payload[2:8] = struct.pack("<H", param) + bytes(4)
+            if cmd_code in MOTION_COMMANDS:
+                payload = motion_request(node_id, cmd_code, channel, param, motion_speed)
 
             tx_frame = RawCanFrame(
                 arbitration_id=build_can_id(
@@ -270,38 +281,24 @@ def parse_system_scan_responders(frames: tuple[RawCanFrame, ...]) -> dict[int, d
                 timestamp=raw.timestamp,
             )
 
-    # Thermo now fragments F001 explicitly; do not accept incomplete identity.
-    from domain.thermo import parse_thermo_exchange
-    from domain.fluidics import parse_fluidics_service
-    from domain.sensor import SensorTransaction
+    # Every known executor uses the same complete F001 validation. Metadata
+    # from a partial DATA buffer is diagnostic only, never confirmed identity.
+    from domain.common_services import parse_service_exchange
+    from domain.executor_profiles import EXECUTOR_PROFILES
     for node, info in responders.items():
-        if info.get("type_id") == 0x08:
-            if not 0x90 <= node <= 0x9F:
-                info.update(type_id=None, role=NO_LOCAL_LABEL, channels=NOT_DECODED,
-                            fw_version=NOT_DECODED, status="Sensor address outside assigned family")
-                continue
-            result = SensorTransaction(node, CMD_GET_DEVICE_INFO)
-            for raw in frames:
-                result.feed(raw)
-            if result.ok:
-                info.update(result.identity)
-            else:
-                info.update(type_id=None, role=NO_LOCAL_LABEL,
-                            channels=NOT_DECODED, fw_version=NOT_DECODED,
-                            status=result.error or "Incomplete Sensor F001 response")
-        if info.get("type_id") in (0x02, 0x03):
-            result = (parse_fluidics_service(frames, node, CMD_GET_DEVICE_INFO)
-                      if info["type_id"] == 0x03 else
-                      parse_thermo_exchange(frames, node, CMD_GET_DEVICE_INFO, 0))
-            if result.ok:
-                info["uid"] = result.uid.hex().upper()
-            else:
-                info["status"] = result.message
-                info["channels"] = NOT_DECODED
-                info["fw_version"] = NOT_DECODED
-                if info["type_id"] == 0x03:
-                    info["type_id"] = None
-                    info["role"] = NO_LOCAL_LABEL
+        type_id = info.get("type_id")
+        profile = EXECUTOR_PROFILES.get(type_id)
+        result = parse_service_exchange(frames, node, CMD_GET_DEVICE_INFO,
+                                        device_type=type_id, channels=profile.channels if profile else None)
+        address_valid = (profile is None or profile.address_base <= node <= profile.address_last)
+        if result.ok and address_valid:
+            info.update(result.identity)
+            info["role"] = ROLE_BY_DEVICE_TYPE.get(info["type_id"], NO_LOCAL_LABEL)
+        else:
+            info.update(type_id=None, role=NO_LOCAL_LABEL, channels=NOT_DECODED,
+                        fw_version=NOT_DECODED,
+                        status=result.message if not result.ok else "NodeID outside assigned family")
+            info.pop("uid", None)
     return dict(sorted(responders.items()))
 
 

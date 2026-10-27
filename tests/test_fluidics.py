@@ -170,7 +170,7 @@ def test_controller_moves_panel_only_after_confirmed_f005(app):
     assert dialog.node_id == view.current_node_id == 0x3F
     assert 0x30 not in controller.discovery.discovered_nodes
     assert panel._active_dialogs[0x3F] is dialog
-    assert results[-1] == (0x3F, "0xF005: DONE")
+    assert results[-1] == (0x3F, "CHECK 0xF005 SRV_SET_NODE_ID: DONE")
     assert calls == [{"window_ms": 1000, "complete_response": True}] * 2
     dialog.close()
     panel.close()

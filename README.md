@@ -2,6 +2,10 @@
 
 Engineering desktop tool for DDS-240 service, bring-up, CAN-bus inspection, and executor-board diagnostics.
 
+Architecture: [current modules and requirements](readme/ARCHITECTURE.md),
+[agreed requirements and decisions](readme/ARCHITECTURE_DECISIONS.md),
+[documentation index](readme/README.md).
+
 Service Studio is not an operator application and it is not a replacement for the STM32H723 Conductor. Its current role is to help engineers configure the CAN adapter, inspect DDS-240 traffic, run controlled bench discovery, and keep reproducible session logs while developing and validating DDS-240 executor boards.
 
 **Mandatory ecosystem rule (user clarification, 2026-10-21):** Conductor
@@ -13,6 +17,10 @@ board-specific behaviour stays in the domain. Studio must not invent its own
 system policies, permission modes or protocol. Before changing behaviour,
 check the ecosystem contracts and the corresponding real firmware functions.
 Unimplemented or unverified emulation remains explicitly incomplete.
+**Same contract means the same implementation and behaviour for every board,
+including command side effects:** inventory, background clients, statistics,
+data invalidation and UI. This rule is not limited to parsing or logging.
+Exceptions require a documented domain contract. See ST-R13 and ADR-002.
 Terminal output, logs and UI must reflect actual subsystem execution. Scripts,
 wrappers and decoders must not fabricate or repair results to obtain expected
 output, hide errors, or turn incomplete exchanges into success. Fix the
@@ -159,11 +167,17 @@ This plugin does not support propagateSizeHints()
 device panel. Heater/Cooler is identified by the returned DeviceType `0x07`,
 including after a NodeID change. Its default address is `0x80`.
 
-Sequential Poll now queries **70 addresses**, ten per executor family:
-`0x20–0x29`, `0x30–0x39`, `0x40–0x49`, `0x50–0x59`, `0x60–0x69`,
-`0x70–0x79`, `0x80–0x89`. These are discovery candidates, not inferred
-device identities or new NodeID allocation rules. Use broadcast System Scan
-for addresses outside these ranges.
+Sequential Poll queries **128 allocated addresses**, `0x20–0x9F`, sixteen
+instances per family, including Sensor. These are discovery candidates;
+identity and UID come from a complete validated F001, never from the address.
+
+Offline executor alignment (2026-10-21): Motion, Photometer, Scanner, LLD and
+Heater/Cooler share the same service parsing, UID display, F005 relocation,
+reset effects and F007 tables. Unknown channel values stay unknown. Scanner
+and LLD domain replies are assembled separately from service DATA; incomplete
+responses never become zero-filled measurements. Firmware/HAL is not changed.
+The current LLD source uses a nonzero service DONE selector; this remains a
+visible contract error until firmware alignment. Hardware validation is pending.
 
 Heater/Cooler controls:
 

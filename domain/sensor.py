@@ -6,18 +6,41 @@ search snapshots are exposed immediately, without waiting for DONE.
 
 from dataclasses import dataclass
 import struct
+from types import MappingProxyType
 
+from domain.common_services import SERVICES, ServiceTransaction
 from domain.dds240_decoder import (
     CAN_ADDR_SENSOR_BOARD_BASE, CAN_ADDR_SENSOR_BOARD_LAST,
     CAN_CMD_SENSOR_GET_INSTALLED_MASK as GET_MASK,
     CAN_CMD_SENSOR_SET_INSTALLED_MASK as SET_MASK,
     CAN_CMD_SENSOR_SEARCH_POSITION as SEARCH,
     CAN_CMD_SENSOR_READ_STATE as READ_STATE,
+    CAN_SENSOR_RESOURCE_DISPENSER_DISC,
+    CAN_SENSOR_RESOURCE_MIXER_DISC,
+    CAN_SENSOR_RESOURCE_REAGENT_ROTOR,
+    CAN_SENSOR_RESOURCE_REACTION_ROTOR,
     decode_frame, error_name,
 )
 
 SENSOR_COMMANDS = frozenset((GET_MASK, SET_MASK, SEARCH, READ_STATE))
-SENSOR_SERVICES = frozenset(range(0xF001, 0xF008))
+SENSOR_SERVICES = frozenset(SERVICES)
+
+
+@dataclass(frozen=True)
+class SensorResource:
+    label: str
+    channels: tuple[int, ...]
+    read_implemented: bool = False
+
+
+# Resource IDs: global config; input assignments: Sensor device_mapping.h.
+# Only dispenser START has a read/search implementation today.
+SENSOR_RESOURCES = MappingProxyType({
+    CAN_SENSOR_RESOURCE_DISPENSER_DISC: SensorResource("Дозатор", (5, 6), True),
+    CAN_SENSOR_RESOURCE_MIXER_DISC: SensorResource("Миксер", (2, 3)),
+    CAN_SENSOR_RESOURCE_REAGENT_ROTOR: SensorResource("Ротор образцов и реагентов", (8,)),
+    CAN_SENSOR_RESOURCE_REACTION_ROTOR: SensorResource("Реакционный ротор", (9, 10)),
+})
 
 
 def valid_installed_mask(mask):
@@ -58,6 +81,8 @@ class SensorSnapshot:
     found: bool
     sequence: int
     source: str
+    resource: int = CAN_SENSOR_RESOURCE_DISPENSER_DISC
+    received_at: float | None = None
 
 
 class SensorTransaction:
@@ -75,18 +100,32 @@ class SensorTransaction:
         self.message = "Awaiting ACK"
         self.mask = None
         self.snapshot = None
-        self.chunks = []
         self.metrics = {}
         self.uid = None
         self.identity = None
         self.data_count = 0
+        self._service = (ServiceTransaction(node, command, param, device_type=8, channels=20)
+                         if command in SERVICES else None)
+
+    @property
+    def service_result(self):
+        return self._service.result() if self._service is not None else None
 
     def fail(self, message):
+        if self._service is not None:
+            self._service.fail(message)
         self.error = self.message = message
         self.ok = False
 
     def feed(self, raw):
         """Return True for a consumed response; ignore unrelated bus traffic."""
+        if self._service is not None:
+            consumed = self._service.feed(raw)
+            for name in ("ack", "terminal", "ok", "error", "message", "metrics", "uid", "identity"):
+                setattr(self, name, getattr(self._service, name))
+            if self.identity is not None:
+                self.identity["role"] = "Sensors"
+            return consumed
         decoded = decode_frame(raw)
         f = decoded.id_fields
         reply_node = self.param if self.command == 0xF005 else self.node
@@ -121,7 +160,7 @@ class SensorTransaction:
                 self.fail("DATA without matching ACK or invalid transaction")
             else:
                 try:
-                    self._data(decoded.sequence, decoded.payload)
+                    self._data(decoded.sequence, decoded.payload, raw.timestamp)
                 except ValueError as exc:
                     self.fail(str(exc))
         else:
@@ -139,7 +178,7 @@ class SensorTransaction:
                 self.message = "DONE"
         return True
 
-    def _data(self, sequence, payload):
+    def _data(self, sequence, payload, timestamp=0):
         if self.command in (SEARCH, READ_STATE):
             resource, position_type, position, pair, found, reserved = payload
             if (resource, position_type, position, reserved) != (0, 0, 0, 0) or pair > 3 or found not in (0, 1) or bool(found) != (pair == 0):
@@ -155,23 +194,14 @@ class SensorTransaction:
                 source = "Detection snapshot"
             if not valid:
                 raise ValueError("Invalid Sensor DATA order/sequence")
-            self.snapshot = SensorSnapshot(pair, bool(found), sequence, source)
+            self.snapshot = SensorSnapshot(pair, bool(found), sequence, source,
+                                           resource, timestamp if timestamp > 0 else None)
             self.message = source
         elif self.command == GET_MASK:
             mask = int.from_bytes(payload[:4], "little")
             if self.data_count or sequence != 0x80 or any(payload[4:]) or not valid_installed_mask(mask):
                 raise ValueError("Invalid installed-mask DATA")
             self.mask = mask
-        elif self.command in (0xF001, 0xF004):
-            sequences = (0, 1, 0x82) if self.command == 0xF001 else (0, 0x81)
-            if self.data_count >= len(sequences) or sequence != sequences[self.data_count]:
-                raise ValueError("Invalid identity/UID fragment sequence")
-            self.chunks.append(payload)
-        elif self.command == 0xF007:
-            metric, value = struct.unpack("<HI", payload)
-            if sequence != 0x80 or metric not in range(1, 19) or metric in self.metrics:
-                raise ValueError("Invalid or duplicate F007 metric")
-            self.metrics[metric] = value
         else:
             raise ValueError("Unexpected DATA for command")
         self.data_count += 1
@@ -182,18 +212,3 @@ class SensorTransaction:
                 raise ValueError("DONE without final snapshot")
         elif self.command == GET_MASK and self.mask is None:
             raise ValueError("DONE without installed mask")
-        elif self.command in (0xF001, 0xF004):
-            blob = b"".join(self.chunks)
-            if self.command == 0xF001:
-                if len(blob) != 18 or blob[0] != 8 or blob[3] != 20 or any(blob[16:]):
-                    raise ValueError("Incomplete or invalid Sensor identity")
-                self.uid = blob[4:16]
-                self.identity = dict(addr=self.node, type_id=8, channels=20,
-                                     fw_version=f"{blob[1]}.{blob[2]}", role="Sensors",
-                                     uid=self.uid.hex().upper(), status="DONE")
-            else:
-                if len(blob) != 12:
-                    raise ValueError("Incomplete Sensor UID")
-                self.uid = blob
-        elif self.command == 0xF007 and len(self.metrics) != 18:
-            raise ValueError("Incomplete F007: expected 18 metrics")

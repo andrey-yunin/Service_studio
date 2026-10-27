@@ -84,18 +84,20 @@ def test_nack_and_f007_are_not_channel_status():
     assert not result.ok and "DEVICE_BUSY" in result.message
     frames = exchange(struct.pack("<HI", 1, 77), cmd=0xF007, ch=0)
     result = parse_heater_exchange(frames, 0x80, 0xF007, 0)
-    assert result.ok and result.status is None and result.metrics == ((1, 77),)
+    assert not result.ok and "missing" in result.message
+    assert result.status is None and result.metrics == ((1, 77),)
     assert not parse_heater_exchange(frames, 0x80, 0x0810, 1).ok
 
 
 def test_discovery_uses_device_type_at_changed_address():
     payload = bytes([7, 1, 0, 4]) + bytes(14)
-    frames = tuple(response(3, bytes([2, index | (0x80 if index == 2 else 0)])
-                            + payload[index*6:index*6+6], 0x35) for index in range(3))
-    frames += (response(3, bytes.fromhex("01 01 F0 00 00 00 00 00"), 0x35),)
-    info = parse_system_scan_responders(frames)[0x35]
+    frames = (response(1, bytes.fromhex("01 F0 00 00 00 00 00 00"), 0x8F),)
+    frames += tuple(response(3, bytes([2, index | (0x80 if index == 2 else 0)])
+                             + payload[index*6:index*6+6], 0x8F) for index in range(3))
+    frames += (response(3, bytes.fromhex("01 01 F0 00 00 00 00 00"), 0x8F),)
+    info = parse_system_scan_responders(frames)[0x8F]
     assert info["role"] == "Heater/Cooler" and info["channels"] == 4
-    assert participant_key_for_info(0x35, info) == "heater_cooler"
+    assert participant_key_for_info(0x8F, info) == "heater_cooler"
     assert participant_key_for_info(0x80, {"type_id": None}) is None
 
 
@@ -124,12 +126,10 @@ def test_sequential_poll_addresses_and_progress():
         result = await service.sequential_poll(AdapterConfig(), progress=update)
         assert result.ok
         addresses = [parse_can_id(frame.arbitration_id).dst for frame in port.sent]
-        expected = [base+i for base in (0x20, 0x40, 0x50, 0x60, 0x70, 0x80) for i in range(10)]
-        expected[10:10] = list(range(0x30, 0x40))
-        expected.extend(range(0x90, 0xA0))
+        expected = list(range(0x20, 0xA0))
         assert addresses == expected
         assert tuple(addresses) == SEQUENTIAL_POLL_ADDRESSES
-        assert progress == list(range(1, 93))
+        assert progress == list(range(1, 129))
     asyncio.run(run())
 
 
@@ -237,4 +237,5 @@ def test_reassigned_heater_does_not_enter_legacy_thermo_handler(app):
 def test_f007_does_not_complete_without_done():
     frames = exchange(struct.pack("<HI", 1, 77), cmd=0xF007, ch=0)
     result = parse_heater_exchange(frames[:2], 0x80, 0xF007, 0)
-    assert not result.ok and not result.metrics
+    assert not result.ok and result.metrics == ((1, 77),)
+    assert "No complete" in result.message

@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 
+from domain.common_services import SERVICES, parse_service_exchange
 from domain.can_frame import RawCanFrame
 from domain.dds240_decoder import decode_frame, error_name
 
@@ -65,9 +66,11 @@ def parse_heater_exchange(frames: tuple[RawCanFrame, ...], node_id: int,
     The caller supplies frames from its serialized exchange, not a last-command
     guess from a passive monitor. DATA is published only after matching DONE.
     """
+    if command in SERVICES:
+        result = parse_service_exchange(frames, node_id, command, device_type=7, channels=4)
+        return HeaterExchange(result.ok, result.message, metrics=result.metrics)
     ack = False
     status = None
-    metrics = {}
     for raw in frames:
         decoded = decode_frame(raw)
         fields = decoded.id_fields
@@ -93,21 +96,11 @@ def parse_heater_exchange(frames: tuple[RawCanFrame, ...], node_id: int,
                 return HeaterExchange(False, f"Invalid status: {exc}")
             if status.channel != channel:
                 return HeaterExchange(False, "Status channel mismatch")
-        elif decoded.frame_type == "DATA" and command == 0xF007:
-            if not ack or decoded.sequence != 0x80:
-                return HeaterExchange(False, "Invalid diagnostic DATA order/sequence")
-            metric = int.from_bytes(decoded.payload[:2], "little")
-            if metric in metrics:
-                return HeaterExchange(False, "Duplicate diagnostic metric")
-            metrics[metric] = int.from_bytes(decoded.payload[2:], "little")
         elif decoded.frame_type == "DONE":
             expected_channel = 0 if command == 0x08FF else channel
             if not ack or decoded.payload[0] != expected_channel:
                 return HeaterExchange(False, "Invalid DONE/ACK or channel mismatch")
             if command == 0x0810 and status is None:
                 return HeaterExchange(False, "DONE without status DATA")
-            if command == 0xF007 and not metrics:
-                return HeaterExchange(False, "DONE without diagnostic DATA")
-            return HeaterExchange(True, status.summary if status else "DONE", status,
-                                  tuple(metrics.items()))
+            return HeaterExchange(True, status.summary if status else "DONE", status)
     return HeaterExchange(False, "No complete response within exchange window")

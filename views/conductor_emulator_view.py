@@ -1,5 +1,12 @@
 import asyncio
 import time
+from domain.common_services import SERVICES
+from application.uart_diagnostics_service import UartDiagnosticsService
+from domain.can_status import metric_name
+from domain.executor_profiles import EXECUTOR_PROFILES
+from domain.uart_diagnostics import UART_PROFILES
+from views.executor_log import ExecutorLog, format_service_result
+from views.sensor_configuration import SensorConfiguration
 from application.thermo_poll_schedule import (
     ThermoPollSchedule, THERMO_POLL_PERIOD_MS, MONITOR_TICK_MS,
 )
@@ -22,18 +29,20 @@ from PySide6.QtWidgets import (
     QTextEdit,
     QTabWidget,
     QLineEdit,
+    QScrollArea,
 )
 
 from domain.dds240_decoder import CAN_ADDR_CONDUCTOR
 from domain.thermo import serial_to_rom, validate_rom
 from domain.sensor import GET_MASK, SET_MASK, SEARCH, READ_STATE, valid_installed_mask
+from domain.motion import MOTION_COMMANDS, ROTATE, HOME, CONTINUOUS, STOP, motion_request
 
 
 COMMANDS_BY_DEVICE_TYPE = {
     0x01: [  # Step Motors
-        ("Rotate (0x0101)", 0x0101, True, True, "Steps (e.g. 1000)"),
-        ("Home (0x0102)", 0x0102, True, True, "Speed (Hz, e.g. 500)"),
-        ("Start Continuous (0x0103)", 0x0103, True, True, "Speed (Hz/100, e.g. 10)"),
+        ("Переместить (0x0101)", 0x0101, True, True, "Steps and separate speed; direction selected below"),
+        ("К программному нулю (0x0102)", 0x0102, True, True, "Absolute software coordinate0; no sensor homing"),
+        ("Непрерывно (0x0103)", 0x0103, True, True, "STEP/s, multiple of100; uses current axis direction"),
         ("Stop (0x0104)", 0x0104, True, False, ""),
     ],
     0x02: [  # Thermo
@@ -58,6 +67,13 @@ COMMANDS_BY_DEVICE_TYPE = {
     0x05: [  # Scanner
         ("Scan Request (0x0601)", 0x0601, False, True, "Timeout (sec, e.g. 10)"),
         ("Get Last Data (0x0602)", 0x0602, False, False, ""),
+        ("Версия сканера / сырой RX (0x0603)", 0x0603, False, False, ""),
+        ("Один короткий бип / сырой RX (0x0604)", 0x0604, False, False, ""),
+    ],
+    0x06: [  # LLD: read-only status and explicit control in the Conductor panel.
+        ("Get LLD Status (0x0701)", 0x0701, False, False, "Read frequencies, baseline and state"),
+        ("Arm LLD (0x0702)", 0x0702, False, False, "Starts measurement and resets baseline"),
+        ("Disarm LLD (0x0703)", 0x0703, False, False, "Stops monitoring"),
     ],
     0x07: [  # Heater/Cooler: ecosystem §3.2.6, zero-based channels.
         ("Set Power (0x0801)", 0x0801, True, True, "Peltier duty 0..100%"),
@@ -76,6 +92,7 @@ COMMANDS_BY_DEVICE_TYPE = {
 }
 
 SERVICE_COMMANDS = [
+    ("Get Device Info (0xF001)", 0xF001, False, False, ""),
     ("Get Status (0xF007)", 0xF007, False, False, ""),
     ("Reboot (0xF002)", 0xF002, False, False, ""),
     ("Commit to Flash (0xF003)", 0xF003, False, False, ""),
@@ -104,35 +121,14 @@ def request_service_key(parent, command):
     return key if ok else None
 
 
-ERROR_NAMES = {
-    0x0001: "UNKNOWN_CMD",
-    0x0002: "INVALID_DEVICE_ID",
-    0x0003: "DEVICE_BUSY",
-    0x0004: "INVALID_KEY",
-    0x0005: "FLASH_WRITE",
-    0x0006: "INVALID_PARAM",
-    0xE400: "THERMO_SENSOR_FAILURE",
-    0xE401: "THERMO_SENSOR_NOT_FOUND",
-    0xE402: "THERMO_COMM",
-    0xE403: "THERMO_CONVERSION_TIMEOUT",
-    0xE404: "THERMO_CALIBRATION",
-}
-
-METRIC_NAMES = {
-    1: "RX_TOTAL", 2: "TX_TOTAL", 3: "RX_Q_OVF", 4: "TX_Q_OVF",
-    5: "DISPATCH_OVF", 6: "DROP_NOT_EXT", 7: "DROP_WRONG_DST",
-    8: "DROP_WRONG_TYPE", 9: "DROP_WRONG_DLC", 10: "TX_MB_TOUT",
-    11: "TX_HAL_ERR", 12: "ERR_CB", 13: "ERR_WARN", 14: "ERR_PASSIVE",
-    15: "BUS_OFF", 16: "LAST_HAL_ERR", 17: "LAST_ESR", 18: "APP_Q_OVF",
-}
-
-
 class DeviceControlPanelDialog(QDialog):
     def __init__(self, node_id, info, parent_view):
         super().__init__(parent_view)
         self.node_id = node_id
         self.info = info
         self.parent_view = parent_view
+        self._executor_log = ExecutorLog(node_id, device_type=info.get("type_id"),
+                                         channels=info.get("channels"))
         
         self.setWindowTitle(f"Control Panel: Node 0x{node_id:02X} ({info.get('role', 'Unknown')})")
         self.setMinimumWidth(400)
@@ -149,9 +145,14 @@ class DeviceControlPanelDialog(QDialog):
         self._last_scan_count = 0
         self._last_detect_rom = None
         self._detect_roms: list[str] = []
+        self._reset_identity_pending = False
+        self._reset_expected_uid = None
+        self._uart_diagnostics = UartDiagnosticsService(
+            self.parent_view.emulator_command_requested.emit, self._show_uart_diagnostics)
         self._build_ui()
         self.parent_view.device_log_received.connect(self._on_device_log)
         self.parent_view.command_result_received.connect(self._on_command_result)
+        self.parent_view.diagnostic_exchange_completed.connect(self._on_diagnostic_exchange)
         if info.get("type_id") == 0x02:
             self.parent_view.thermo_exchange_completed.connect(self._on_thermo_exchange)
 
@@ -163,61 +164,61 @@ class DeviceControlPanelDialog(QDialog):
         if node_id != self.node_id:
             return
 
-        import time
-        import struct
-        t = time.strftime("%H:%M:%S")
-        # Directed requests from the Conductor (src=0x10) are routed here with the
-        # destination node id; show them as TX so Host commands are visible on the bus.
-        request_from_conductor = (
-            getattr(getattr(decoded, "id_fields", None), "src", None)
-            == CAN_ADDR_CONDUCTOR
-        )
-        prefix = "TX" if request_from_conductor else "RX"
-        text = f"[{t}] {prefix}: {decoded.description}"
-        payload = getattr(decoded, "payload", b"") or b""
-        if self.info.get("type_id") in (0x02, 0x08) or request_from_conductor or not payload:
+        self._executor_log.node = self.node_id
+        text = self._executor_log.format(decoded)
+        if text is not None:
             self.console.append(text)
-            return
+            service = self._executor_log.service
+            if (decoded.frame_type == "NACK" and service is not None
+                    and decoded.command_code == service.command
+                    and service.terminal and service.error_code is not None):
+                # Use the common validated response, never infer rejection from
+                # log text or from a failed transport. Keep it visible across polls.
+                reason = ("Ключ не принят" if service.error_code == 0x0004
+                          else "Команда отклонена платой")
+                self.service_rejection_label.setText(
+                    f"Последний отказ: {reason}. Команда 0x{service.command:04X}, "
+                    f"NACK 0x{service.error_code:04X}.\n{service.message}")
+                self.service_rejection.show()
 
-        cmd = self.parent_view.last_cmd_for(node_id)
-        subtype_label = getattr(decoded, "subtype_label", None)
-        frame_type = getattr(decoded, "frame_type", "")
+    def begin_reset_feedback(self, command):
+        """DONE accepts reset; rediscovery separately confirms identity availability."""
+        self.invalidate_tmc_diagnostics()
+        self._reset_identity_pending = True
+        self._reset_expected_uid = self.info.get("uid")
+        action = "Перезагрузка" if command == 0xF002 else "Заводской сброс"
+        self.reset_feedback_label.setText(
+            f"{action}: получен DONE 0x{command:04X}.\n"
+            "Плата должна перезапуститься. Доступность после команды ещё не подтверждена.\n"
+            "Выполните повторный Scan для проверки NodeID и UID.")
+        self.reset_feedback.setStyleSheet(
+            "background-color: #fff4d6; color: #704700; border: 1px solid #b57a00;")
+        self.reset_feedback.show()
 
-        if frame_type == "NACK" and len(payload) >= 2:
-            error_code = int.from_bytes(payload[0:2], "little")
-            error_name = ERROR_NAMES.get(error_code, f"0x{error_code:04X}")
-            text += f" | NACK {error_name}"
+    def update_reset_feedback(self, nodes):
+        """Return a freshly discovered matching identity; never infer it from NodeID."""
+        if not self._reset_identity_pending:
+            return None
+        if not self._reset_expected_uid:
+            if self.node_id in nodes:
+                self.reset_feedback_label.setText(
+                    "Узел снова обнаружен, но UID до reset неизвестен.\n"
+                    "Соответствие прежней плате не подтверждено.")
+            return None
+        matches = [(node, info) for node, info in nodes.items()
+                   if info.get("uid") == self._reset_expected_uid
+                   and info.get("type_id") == self.info.get("type_id")]
+        if len(matches) != 1:
+            return None
+        node, info = matches[0]
+        self._reset_identity_pending = False
+        self.reset_feedback_label.setText(
+            f"Плата снова обнаружена: NodeID 0x{node:02X}, UID совпадает.\n"
+            "Доступность подтверждена ответом идентификации после команды reset.")
+        self.reset_feedback.setStyleSheet(
+            "background-color: #e8f5ee; color: #155c36; border: 1px solid #27804d;")
+        return node, info
 
-        elif subtype_label == "DONE" and payload:
-            text += f" | result={payload[0]}"
-
-        elif subtype_label == "DATA":
-            data = payload
-            if self.info.get("type_id") == 0x07:
-                # Heater DATA is interpreted from the completed exchange only.
-                text += f" data={data.hex().upper()}"
-            elif cmd == 0xF007:
-                if len(data) >= 6:
-                    metric_id, value = struct.unpack("<HI", data[:6])
-                    m_name = METRIC_NAMES.get(metric_id, f"0x{metric_id:04X}")
-                    text += f" | Status Metric: {m_name} = {value}"
-            elif cmd == 0x9011 and len(data) >= 2:
-                raw_t = struct.unpack("<h", data[:2])[0]
-                text += f" | Temp: {raw_t / 10.0:.1f} C"
-            elif cmd == 0x9010 and len(data) >= 3:
-                ch = data[0]
-                raw_t = struct.unpack("<h", data[1:3])[0]
-                text += f" | Channel {ch}: {raw_t / 10.0:.1f} C"
-            elif cmd == 0xF101 and len(data) >= 1:
-                self._last_scan_count = data[0]
-                text += f" | Scan: {data[0]} sensor(s)"
-            else:
-                text += f" data={data.hex().upper()}"
-        else:
-            text += f" data={payload.hex().upper()}"
-
-        self.console.append(text)
-        
     def _build_ui(self):
         layout = QVBoxLayout(self)
         
@@ -227,6 +228,34 @@ class DeviceControlPanelDialog(QDialog):
             f"<b>Channels:</b> {self.info.get('channels')}"
         )
         layout.addWidget(header)
+
+        self.service_rejection = QWidget()
+        self.service_rejection.setStyleSheet(
+            "background-color: #fff0f0; color: #8b1111; "
+            "border: 1px solid #c13a3a; border-radius: 4px;")
+        rejection_layout = QHBoxLayout(self.service_rejection)
+        self.service_rejection_label = QLabel()
+        self.service_rejection_label.setTextFormat(Qt.PlainText)
+        self.service_rejection_label.setWordWrap(True)
+        self.service_rejection_label.setStyleSheet("border: none; font-weight: bold;")
+        rejection_layout.addWidget(self.service_rejection_label, 1)
+        dismiss_rejection = QPushButton("Скрыть")
+        dismiss_rejection.clicked.connect(self.service_rejection.hide)
+        rejection_layout.addWidget(dismiss_rejection)
+        self.service_rejection.hide()
+        layout.addWidget(self.service_rejection)
+
+        self.reset_feedback = QWidget()
+        reset_layout = QHBoxLayout(self.reset_feedback)
+        self.reset_feedback_label = QLabel()
+        self.reset_feedback_label.setTextFormat(Qt.PlainText)
+        self.reset_feedback_label.setWordWrap(True)
+        reset_layout.addWidget(self.reset_feedback_label, 1)
+        self.reset_scan_button = QPushButton("Повторный Scan")
+        self.reset_scan_button.clicked.connect(self.parent_view.system_scan_requested.emit)
+        reset_layout.addWidget(self.reset_scan_button)
+        self.reset_feedback.hide()
+        layout.addWidget(self.reset_feedback)
         
         main_hlayout = QHBoxLayout()
         
@@ -243,30 +272,90 @@ class DeviceControlPanelDialog(QDialog):
         heater = self.info.get("type_id") == 0x07
         sensor = self.info.get("type_id") == 0x08
         last_ch, last_param = self.parent_view._last_params_global.get(
-            self.node_id, (0, 0) if heater or sensor or self.info.get("type_id") == 0x02 else (1, 5000))
+            self.node_id, (0, 5000 if self.info.get("type_id") == 3 else 0))
         
-        config_vlayout.addWidget(QLabel("Channel:"))
-        self.ch_spin = QSpinBox()
-        max_ch = 0 if sensor else 3 if heater else 7 if self.info.get("type_id") == 0x02 else 15
+        motion = self.info.get("type_id") == 1
+        config_vlayout.addWidget(QLabel("Выход по таблице прошивки:" if motion else "Channel:"))
+        self.ch_spin = QSpinBox(config_group)
+        profile = EXECUTOR_PROFILES.get(self.info.get("type_id"))
+        max_ch = 0 if sensor else profile.channels - 1 if profile else 0
         self.ch_spin.setRange(0, max_ch)
         self.ch_spin.setValue(last_ch)
-        config_vlayout.addWidget(self.ch_spin)
+        if motion:
+            self.motion_output = QComboBox()
+            for motor_id in range(8):
+                self.motion_output.addItem(f"Выход {motor_id + 1} — motor_id {motor_id}", motor_id)
+            self.motion_output.setToolTip("Номер выхода в таблице прошивки. Соответствие маркировке разъёмов платы требует сверки.")
+            self.motion_output.setCurrentIndex(self.ch_spin.value())
+            self.motion_output.currentIndexChanged.connect(self.ch_spin.setValue)
+            self.ch_spin.valueChanged.connect(self.motion_output.setCurrentIndex)
+            config_vlayout.addWidget(self.motion_output)
+            self.ch_spin.hide()
+        else:
+            config_vlayout.addWidget(self.ch_spin)
         
-        config_vlayout.addWidget(QLabel("Parameter:"))
+        config_vlayout.addWidget(QLabel("Новый NodeID для F005:" if motion else "Parameter:"))
         self.param_spin = QSpinBox()
         self.param_spin.setRange(0, 1000000)
         self.param_spin.setSingleStep(500)
         self.param_spin.setValue(last_param)
+        if self.info.get("type_id") == 5:
+            self.param_spin.setRange(0, 65535)
+            self.param_spin.setSingleStep(1)
+            if self.node_id not in self.parent_view._last_params_global:
+                self.param_spin.setValue(10)
         config_vlayout.addWidget(self.param_spin)
+        if motion:
+            self.param_spin.setSingleStep(1)
+            self.motion_steps = QSpinBox()
+            self.motion_steps.setRange(0, 0x7FFFFFFF)
+            self.motion_steps.setValue(100)
+            self.motion_direction = QComboBox()
+            self.motion_direction.addItem("Положительное (+шаги)", 1)
+            self.motion_direction.addItem("Обратное (−шаги)", -1)
+            self.motion_rotate_speed = QSpinBox()
+            self.motion_rotate_speed.setRange(4, 1020)
+            self.motion_rotate_speed.setSingleStep(4)
+            self.motion_rotate_speed.setValue(200)
+            self.motion_home_speed = QSpinBox()
+            self.motion_home_speed.setRange(1, 20000)
+            self.motion_home_speed.setValue(200)
+            self.motion_continuous_speed = QSpinBox()
+            self.motion_continuous_speed.setRange(100, 20000)
+            self.motion_continuous_speed.setSingleStep(100)
+            self.motion_continuous_speed.setValue(200)
+            for label, widget in (
+                    ("ROTATE: число импульсов STEP", self.motion_steps),
+                    ("ROTATE: направление", self.motion_direction),
+                    ("ROTATE: скорость STEP/с (кратно 4)", self.motion_rotate_speed),
+                    ("Программный ноль: скорость STEP/с", self.motion_home_speed),
+                    ("Непрерывно: скорость STEP/с (кратно 100)", self.motion_continuous_speed)):
+                config_vlayout.addWidget(QLabel(label))
+                config_vlayout.addWidget(widget)
+            help_text = QLabel(
+                "Направление выбирается для ROTATE. Непрерывное вращение использует текущее направление оси.\n"
+                "Программный ноль — координата 0 в памяти, без поиска датчика.\n"
+                "ACK — приём. DONE для ROTATE — окончание, для непрерывного вращения — запуск режима.\n"
+                "Контролируйте CAN и STOP.")
+            help_text.setWordWrap(True)
+            config_vlayout.addWidget(help_text)
+            self.tmc_diagnostics_button = QPushButton("Прочитать диагностику TMC / UART")
+            self.uart_diagnostics_button = self.tmc_diagnostics_button
+            self.uart_diagnostics_button.clicked.connect(self._read_uart_diagnostics)
+            config_vlayout.addWidget(self.tmc_diagnostics_button)
+            self.tmc_diagnostics_label = QLabel("Диагностика TMC ещё не запрашивалась.")
+            self.tmc_diagnostics_label.setWordWrap(True)
+            self.tmc_diagnostics_label.setTextFormat(Qt.PlainText)
+            self.tmc_diagnostics_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            config_vlayout.addWidget(self.tmc_diagnostics_label)
         if sensor:
             self.ch_spin.setEnabled(False)
             self.ch_spin.setToolTip("Current position commands address dispenser resource 0, START/0.")
             self.param_spin.setRange(0, 0xFFFFF)
             self.param_spin.setSingleStep(1)
             sensor_help = QLabel(
-                "Parameter: installed mask (SET) or new NodeID (F005), decimal.\n"
-                "Example mask: channels 2/3/5/6 = 54 (0x36).\n"
-                "Pairs 2/3 and 5/6 must each be enabled/disabled together.\n"
+                "Комплектация выбирается в списке оборудования ниже.\n"
+                "Parameter: new NodeID (F005), decimal.\n"
                 "GET mask, SEARCH, READ and F007 have no numeric parameter.\n"
                 "SEARCH / READ: dispenser START only; GPIO 00 means found.\n"
                 "Move the test strip manually; no Motion commands are sent.")
@@ -289,6 +378,10 @@ class DeviceControlPanelDialog(QDialog):
             self.param_spin.setSingleStep(1)
         
         config_vlayout.addStretch()
+        if sensor:
+            self.sensor_configuration = SensorConfiguration()
+            self.sensor_configuration.command_requested.connect(self._send_sensor_configuration)
+            right_layout.addWidget(self.sensor_configuration)
         right_layout.addWidget(config_group)
 
         if self.info.get("type_id") == 0x02:
@@ -303,6 +396,8 @@ class DeviceControlPanelDialog(QDialog):
             cmds_vlayout.addWidget(QLabel("No commands for this device."))
         else:
             for label_text, cmd_code, needs_ch, needs_param, placeholder in cmd_list:
+                if sensor and cmd_code in (GET_MASK, SET_MASK):
+                    continue
                 btn = QPushButton(label_text)
                 btn.setToolTip(placeholder)
                 if heater and cmd_code == 0x0801:
@@ -321,14 +416,10 @@ class DeviceControlPanelDialog(QDialog):
         service_vlayout = QVBoxLayout(service_group)
         for label_text, cmd_code, needs_ch, needs_param, placeholder in SERVICE_COMMANDS:
             btn = QPushButton(label_text)
-            if self.info.get("type_id") == 0x02 and cmd_code == 0xF005:
-                placeholder = "New Node ID: 64–79 (0x40–0x4F). Enter a decimal value."
-            if self.info.get("type_id") == 0x03 and cmd_code == 0xF005:
-                placeholder = "New Node ID: 48–63 (0x30–0x3F). Enter a decimal value."
-            if self.info.get("type_id") == 0x08 and cmd_code == 0xF005:
-                placeholder = "New Sensor Node ID: 144–159 (0x90–0x9F). Enter a decimal value."
-            if heater and cmd_code == 0xF005:
-                placeholder = "New Node ID: 128–143 (0x80–0x8F). Enter a decimal value; e.g. 129 for 0x81."
+            profile = EXECUTOR_PROFILES.get(type_id)
+            if cmd_code == 0xF005 and profile is not None:
+                placeholder = (f"New Node ID: {profile.address_base}–{profile.address_last} "
+                               f"(0x{profile.address_base:02X}–0x{profile.address_last:02X}). Enter a decimal value.")
             btn.setToolTip(placeholder)
             btn.clicked.connect(self._make_sender(cmd_code, needs_ch, needs_param))
             
@@ -341,15 +432,36 @@ class DeviceControlPanelDialog(QDialog):
                 service_vlayout.addLayout(row_layout)
             else:
                 service_vlayout.addWidget(btn)
+        # All UART profiles use the same application workflow and the existing log.
+        # Motion retains its existing control; other profiles need no extra panel.
+        if type_id in UART_PROFILES and not hasattr(self, "uart_diagnostics_button"):
+            self.uart_diagnostics_button = QPushButton("Диагностика UART (RX/TX)")
+            self.uart_diagnostics_button.setToolTip(
+                "Прочитать сохранённые RX/TX-байты и ошибки UART. Результат — в Device Log. "
+                "Чтение не запускает сканирование.")
+            self.uart_diagnostics_button.clicked.connect(self._read_uart_diagnostics)
+            service_vlayout.addWidget(self.uart_diagnostics_button)
         left_layout.addWidget(service_group)
         
         main_hlayout.addLayout(left_layout)
         main_hlayout.addLayout(right_layout)
-        layout.addLayout(main_hlayout)
+        if sensor or motion:
+            content = QWidget()
+            content.setLayout(main_hlayout)
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setWidget(content)
+            scroll.setMinimumHeight(420)
+            layout.addWidget(scroll, 1)
+            self.resize(850, 780)
+        else:
+            layout.addLayout(main_hlayout)
         
         self.console = QTextEdit()
         self.console.setReadOnly(True)
         self.console.setMinimumHeight(120)
+        if sensor or motion:
+            self.console.setMaximumHeight(160)
         self.console.setStyleSheet("font-family: monospace; font-size: 11px;")
         layout.addWidget(QLabel("Device Log (Responses):"))
         layout.addWidget(self.console)
@@ -363,8 +475,21 @@ class DeviceControlPanelDialog(QDialog):
         self.poll_timer.timeout.connect(self._make_sender(0xF007, False, False))
         if type_id == 0x02:
             self._on_thermo_mode_changed(False)
+        if getattr(self.parent_view, "health_poll_check", None) is not None and self.parent_view.health_poll_check.isChecked():
+            self.poll_checkbox.setEnabled(False)
+
+    def _send_sensor_configuration(self, command, mask):
+        if command == SET_MASK:
+            self.param_spin.setValue(mask)
+        if command in (GET_MASK, SET_MASK):
+            self.sensor_configuration.set_confirmed_mask(None)
+        self._make_sender(command, False, command == SET_MASK)()
 
     def _on_poll_toggled(self, checked):
+        monitor = getattr(self.parent_view, "health_poll_check", None)
+        if checked and monitor is not None and monitor.isChecked():
+            self.poll_checkbox.setChecked(False)
+            return
         if self.info.get("type_id") == 0x02 and not self.thermo_bench_mode.isChecked():
             self.poll_checkbox.setChecked(False)
             self.poll_timer.stop()
@@ -425,7 +550,8 @@ class DeviceControlPanelDialog(QDialog):
         self.thermo_bench_mode.setEnabled(not self._thermo_busy)
         if not bench:
             self.temp_poll_interval.setValue(THERMO_POLL_PERIOD_MS)
-        self.poll_checkbox.setEnabled(bench)
+        monitor = getattr(self.parent_view, "health_poll_check", None)
+        self.poll_checkbox.setEnabled(bench and not (monitor is not None and monitor.isChecked()))
         self.poll_checkbox.setText("Bench F007 (10 s)")
 
     def _on_temperature_period_changed(self, period_ms):
@@ -463,12 +589,16 @@ class DeviceControlPanelDialog(QDialog):
         self._thermo_busy = True
         self.thermo_bench_mode.setEnabled(False)
         self._thermo_requested_param = param
+        self._append_log(f"REQUEST cmd=0x{command:04X} ch={channel} param={param}")
+        self.parent_view.record_command(self.node_id, command)
         self.parent_view.emulator_command_requested.emit(
             self.node_id, command, channel, param)
         return True
 
     def _on_thermo_exchange(self, node, command, channel, outcome):
-        if node != self.node_id or self._closed:
+        readdressed = (command == 0xF005 and outcome.ok
+                       and node == getattr(self, "_node_before_readdress", None))
+        if (node != self.node_id and not readdressed) or self._closed:
             return
         self._thermo_busy = False
         self.thermo_bench_mode.setEnabled(True)
@@ -484,10 +614,6 @@ class DeviceControlPanelDialog(QDialog):
         if outcome.scan_count is not None:
             self._last_scan_count = outcome.scan_count
             detail += f" | found={outcome.scan_count}"
-        if outcome.uid is not None:
-            detail += f" | UID={outcome.uid.hex().upper()}"
-        if outcome.metrics:
-            detail += " | " + "; ".join(f"{METRIC_NAMES.get(k, k)}={v}" for k, v in outcome.metrics)
         if outcome.ack_ms is not None:
             detail += f" | ACK {outcome.ack_ms:.1f} ms"
         if outcome.done_ms is not None:
@@ -499,7 +625,10 @@ class DeviceControlPanelDialog(QDialog):
                 detail += f" | missing required: {missing}" if missing else " | channels 0–3 present"
             detail += " | " + values if values else ""
             self.thermo_summary.setText(detail)
-        self._append_log(f"0x{command:04X} ch={channel}: {detail}")
+        if command in SERVICES:
+            self._append_log(format_service_result(command, outcome))
+        else:
+            self._append_log(f"0x{command:04X} ch={channel}: {detail}")
         if self._thermo_waiter is not None and not self._thermo_waiter.done():
             if self._thermo_waiter_key == (command, channel):
                 self._thermo_waiter.set_result(outcome)
@@ -545,6 +674,7 @@ class DeviceControlPanelDialog(QDialog):
 
     def _stop_thermo_work(self):
         self._closed = True
+        self._uart_diagnostics.invalidate()
         if hasattr(self, "temp_poll_timer"):
             self.temp_poll_timer.stop()
         for task in (self._detect_task, self._map_task):
@@ -657,6 +787,9 @@ class DeviceControlPanelDialog(QDialog):
     def _make_sender(self, cmd_code, needs_ch, needs_param):
         def sender():
             ch = self.ch_spin.value() if needs_ch else 0
+            if self.info.get("type_id") == 1 and cmd_code in MOTION_COMMANDS:
+                self._send_motion(cmd_code, ch)
+                return
 
             # Prompt for the security key only on commands that actually require it.
             if cmd_code in SECURITY_KEYS:
@@ -682,9 +815,11 @@ class DeviceControlPanelDialog(QDialog):
             
             # Migrated executors use their assigned family ranges.
             if cmd_code == 0xF005:
-                minimum, maximum = {0x07: (0x80, 0x8F), 0x02: (0x40, 0x4F),
-                                    0x03: (0x30, 0x3F), 0x08: (0x90, 0x9F)}.get(
-                    self.info.get("type_id"), (0x11, 0x7F))
+                profile = EXECUTOR_PROFILES.get(self.info.get("type_id"))
+                if profile is None:
+                    self._append_log("ERROR: Unknown DeviceType; NodeID range not confirmed")
+                    return
+                minimum, maximum = profile.address_base, profile.address_last
                 if not (minimum <= param <= maximum) or param == CAN_ADDR_CONDUCTOR:
                     self._append_log(f"ERROR: Invalid Node ID {param} (0x{param:X}). Allowed: 0x{minimum:02X}..0x{maximum:02X} ({minimum}..{maximum} decimal).")
                     return
@@ -694,20 +829,76 @@ class DeviceControlPanelDialog(QDialog):
                     self._append_log("Exchange in progress; command not queued")
                 return
 
-            self._append_log(f"TX: cmd=0x{cmd_code:04X} ch={ch} param={param}")
+            self._append_log(f"REQUEST cmd=0x{cmd_code:04X} ch={ch} param={param}")
             self.parent_view.record_command(self.node_id, cmd_code)
             
             self.parent_view._last_params_global[self.node_id] = (self.ch_spin.value(), self.param_spin.value())
             self.parent_view.emulator_command_requested.emit(self.node_id, cmd_code, ch, param)
         return sender
 
+    def invalidate_tmc_diagnostics(self):
+        self._uart_diagnostics.invalidate()
+        if hasattr(self, "uart_diagnostics_button"):
+            self.uart_diagnostics_button.setEnabled(True)
+        if hasattr(self, "tmc_diagnostics_label"):
+            self.tmc_diagnostics_label.setText("Состояние платы изменилось. Запросите диагностику заново.")
+
+    def _read_uart_diagnostics(self):
+        self._uart_diagnostics.start(
+            self.node_id, self.info.get("type_id"), self.ch_spin.value(),
+            mock=self.parent_view.mock_mode_enabled())
+
+    def _read_tmc_diagnostics(self):
+        self._read_uart_diagnostics()
+
+    def _show_uart_diagnostics(self, state):
+        if self._closed:
+            return
+        if hasattr(self, "uart_diagnostics_button"):
+            self.uart_diagnostics_button.setEnabled(not state.busy)
+        if hasattr(self, "tmc_diagnostics_label"):
+            self.tmc_diagnostics_label.setText(state.message)
+        if not state.busy or not hasattr(self, "tmc_diagnostics_label"):
+            self._append_log(state.message)
+
+    def _on_diagnostic_exchange(self, node, command, param, outcome):
+        if not self._closed:
+            self._uart_diagnostics.accept(node, command, param, outcome)
+
+    def _send_motion(self, command, motor_id):
+        if self.parent_view.mock_mode_enabled():
+            self._append_log("Mock discovery only: commands are not sent.")
+            return
+        speed = None
+        if command == ROTATE:
+            param = self.motion_steps.value() * self.motion_direction.currentData()
+            speed = self.motion_rotate_speed.value()
+        elif command == HOME:
+            param = self.motion_home_speed.value()
+        elif command == CONTINUOUS:
+            param = self.motion_continuous_speed.value()
+        else:
+            param = 0
+        try:
+            payload = motion_request(self.node_id, command, motor_id, param, speed)
+        except ValueError as exc:
+            self._append_log(f"NOT SENT: {exc}")
+            return
+        self._append_log(f"REQUEST cmd=0x{command:04X} motor_id={motor_id} data={payload.hex(' ').upper()}")
+        self.parent_view.record_command(self.node_id, command)
+        self.parent_view._last_params_global[self.node_id] = (motor_id, self.param_spin.value())
+        self.parent_view.motion_command_requested.emit(self.node_id, command, motor_id, param, speed)
+
 
 class ConductorEmulatorView(QWidget):
+    health_poll_toggled = Signal(bool)
+    diagnostic_exchange_completed = Signal(int, int, int, object)
     command_result_received = Signal(int, str)
     thermo_exchange_completed = Signal(int, int, int, object)
     system_scan_requested = Signal()
     sequential_poll_requested = Signal()
     emulator_command_requested = Signal(int, int, int, int)  # target_addr, cmd_code, channel, param
+    motion_command_requested = Signal(int, int, int, int, object)  # extra ROTATE speed, or None
     device_log_received = Signal(int, object) # node_id, decoded_frame
 
     def __init__(self):
@@ -735,9 +926,8 @@ class ConductorEmulatorView(QWidget):
 
         self.seq_poll_btn = QPushButton("Sequential Poll")
         self.seq_poll_btn.setToolTip(
-            "76 addresses: 0x20–0x29, 0x30–0x3F, 0x40–0x49, "
-            "0x50–0x59, 0x60–0x69, 0x70–0x79, 0x80–0x89. "
-            "Use System Scan for addresses outside these ranges."
+            "128 allocated addresses: 0x20–0x9F, 16 instances per family. "
+            "DeviceType is read from F001."
         )
         self.seq_poll_btn.clicked.connect(self.sequential_poll_requested.emit)
         controls_layout.addWidget(self.seq_poll_btn)
@@ -781,6 +971,88 @@ class ConductorEmulatorView(QWidget):
         responders_layout.addWidget(self.responders_table)
         layout.addWidget(responders)
 
+        health_group = QGroupBox("Фоновый контроль плат — F007")
+        health_layout = QVBoxLayout(health_group)
+        self.health_poll_check = QCheckBox("Опрос всех плат: каждой раз в 10 с")
+        self.health_poll_check.setToolTip(
+            "Адресные запросы из inventory, разнесённые по времени. "
+            "10 с — предложенный профиль экосистемы. Автовосстановление не выполняется.")
+        self.health_poll_check.toggled.connect(self._on_health_poll_toggled)
+        health_layout.addWidget(self.health_poll_check)
+        self.health_label = QLabel("Остановлен")
+        health_layout.addWidget(self.health_label)
+        self.health_table = QTableWidget(0, 8)
+        self.health_table.setHorizontalHeaderLabels([
+            "NodeID", "Плата", "Проверка", "Полный ответ, с назад",
+            "Ошибок подряд", "Метрик получено", "Следующий запрос, с", "Результат / ожидание"])
+        self.health_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.health_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.health_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.health_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        health_layout.addWidget(self.health_table)
+        self.health_metrics_label = QLabel("Выберите плату для просмотра полученных метрик")
+        health_layout.addWidget(self.health_metrics_label)
+        self.health_metrics_table = QTableWidget(0, 3)
+        self.health_metrics_table.setHorizontalHeaderLabels(["Metric ID", "Метрика", "Значение"])
+        self.health_metrics_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.health_metrics_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.health_metrics_table.setMaximumHeight(160)
+        self.health_table.itemSelectionChanged.connect(self._render_health_metrics)
+        self._health_snapshot = None
+        health_layout.addWidget(self.health_metrics_table)
+        layout.addWidget(health_group)
+
+    def _on_health_poll_toggled(self, enabled):
+        for dialog in self._active_dialogs.values():
+            if enabled:
+                dialog.poll_checkbox.setChecked(False)
+            allowed = (dialog.info.get("type_id") != 2 or dialog.thermo_bench_mode.isChecked())
+            dialog.poll_checkbox.setEnabled(not enabled and allowed)
+        self.health_poll_toggled.emit(enabled)
+
+    def render_health(self, monitor, now_ms):
+        self._health_snapshot = monitor
+        self.health_table.horizontalHeaderItem(3).setText(
+            "Полный ответ, с назад" if monitor.enabled else "Возраст при остановке, с")
+        mode = "Работает" if monitor.enabled else "Остановлен"
+        self.health_label.setText(
+            f"{mode}; клиентов: {len(monitor.clients)}; период платы: 10 с; "
+            f"интервал запросов: {monitor.spacing_ms / 1000:.2f} с")
+        self.health_table.setRowCount(len(monitor.clients))
+        for row, client in enumerate(monitor.clients.values()):
+            result = client.result
+            detail = client.deferred or (result.message if result else "Ещё не проверена")
+            values = [f"0x{client.node:02X}", client.role, client.state.value,
+                      "—" if client.last_success_ms is None else f"{(now_ms - client.last_success_ms) / 1000:.1f}",
+                      str(client.failures), "—" if result is None else str(len(result.metrics)),
+                      f"{max(0, client.next_due_ms - now_ms) / 1000:.1f}" if monitor.enabled else "—", detail]
+            for column, value in enumerate(values):
+                item = self.health_table.item(row, column)
+                if item is None:
+                    self.health_table.setItem(row, column, QTableWidgetItem(value))
+                elif item.text() != value:
+                    item.setText(value)
+        self._render_health_metrics()
+
+    def _render_health_metrics(self):
+        monitor = self._health_snapshot
+        row = self.health_table.currentRow()
+        clients = list(monitor.clients.values()) if monitor is not None else []
+        client = clients[row] if 0 <= row < len(clients) else None
+        result = client.result if client is not None else None
+        metrics = result.metrics if result is not None else ()
+        self.health_metrics_label.setText(
+            f"0x{client.node:02X}: последний результат — {result.message}"
+            if result is not None else "Полученных метрик пока нет")
+        self.health_metrics_table.setRowCount(len(metrics))
+        for row, (key, value) in enumerate(metrics):
+            for column, text in enumerate((f"0x{key:04X}", metric_name(key), str(value))):
+                item = self.health_metrics_table.item(row, column)
+                if item is None:
+                    self.health_metrics_table.setItem(row, column, QTableWidgetItem(text))
+                elif item.text() != text:
+                    item.setText(text)
+
     def _on_test_clicked(self, node_id: int, info: dict):
         if node_id in self._active_dialogs:
             self._active_dialogs[node_id].raise_()
@@ -816,6 +1088,16 @@ class ConductorEmulatorView(QWidget):
         self.responders_table.setRowCount(0)
 
     def update_responders(self, nodes: dict[int, dict]):
+        for old_node, dialog in tuple(self._active_dialogs.items()):
+            identity = dialog.update_reset_feedback(nodes)
+            if identity is not None:
+                node, info = identity
+                if node == old_node or node not in self._active_dialogs:
+                    self._active_dialogs.pop(old_node, None)
+                    dialog.node_id, dialog.info = node, info
+                    dialog.setWindowTitle(
+                        f"Control Panel: Node 0x{node:02X} ({info.get('role', 'Unknown')})")
+                    self._active_dialogs[node] = dialog
         self.responders_table.setRowCount(0)
         for row, (node_id, info) in enumerate(sorted(nodes.items())):
             self.responders_table.insertRow(row)

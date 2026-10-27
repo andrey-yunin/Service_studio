@@ -2,17 +2,27 @@
 
 Дата baseline: 2026-07-01
 
+Архитектура и реестр согласованных требований актуализированы 21.10.2026.
+
+Последний завершённый блок: остальные вкладки исполнителей согласованы с общей
+стратегией идентификации, сервисов и очистки данных; **399 локальных тестов
+прошли**. Аппаратная проверка Motion, Photometer, Scanner, LLD и Heater/Cooler
+остаётся незавершённой. Известные расхождения LLD DONE и формата Scanner
+сохранены явно: [отчёт](WORK_REPORT.md), [ADR-008](ARCHITECTURE_DECISIONS.md#adr-008-согласование-остальных-вкладок-исполнителей).
+
 ## Current Docs
 
 | File | Purpose |
 |:-----|:--------|
 | `../QUICK_START.md` | запуск, окружение, быстрые проверки |
 | `../NEXT_SESSION_PROMPT.md` | файл быстрого входа для следующей сессии |
-| `SERVICE_TOOL_SPECIFICATION.md` | назначение продукта и функциональные границы |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | текущие модули, потоки команд/данных, обязательные ST-R и правила расширения |
+| [ARCHITECTURE_DECISIONS.md](ARCHITECTURE_DECISIONS.md) | согласованные требования и решения ADR с основаниями, реализацией и проверками |
+| [SERVICE_TOOL_SPECIFICATION.md](SERVICE_TOOL_SPECIFICATION.md) | назначение продукта, текущая реализация и функциональные границы |
 | `SERVICE_INFRASTRUCTURE_CONCEPT.md` | архитектура слоев и режимы Bench/Analyzer |
 | `3_Application_Layer.md` | локальная памятка по DDS-240 transaction lifecycle |
 | `IMPLEMENTATION_PLAN.md` | phased implementation plan |
-| `WORK_REPORT.md` | отчет по текущему baseline |
+| [WORK_REPORT.md](WORK_REPORT.md) | результаты завершённых блоков и границы аппаратной проверки |
 
 ## External Source of Truth
 
@@ -35,12 +45,13 @@ Service Studio - инженерный инструмент DDS-240.
 - service discovery/inventory;
 - session CAN log with append-only auto-file history;
 - `F001/F004/F007` health baseline;
-- smoke-test runner;
-- доменные плагины поверх общего transaction engine;
+- smoke-test runner как целевая возможность;
+- общие парсеры сервисов и доменные адаптеры;
 - Analyzer Mode через Conductor-owned safety/policy path.
 
 ## Important Rules
 
+- Текущий код описан в [архитектуре](ARCHITECTURE.md), а согласованные требования сохраняются в [реестре решений](ARCHITECTURE_DECISIONS.md). Новые решения обновляют оба документа; результаты блоков испытаний — WORK_REPORT.
 - **Начать с [обязательного правила эмуляции реальной DDS-240](SERVICE_INFRASTRUCTURE_CONCEPT.md#ecosystem-emulation-rule).**
   В системе управляет Дирижёр; эмулятор воспроизводит его поведение по
   контрактам и реальному коду. Команды — в Conductor Emulator, вкладки

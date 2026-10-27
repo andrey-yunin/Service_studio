@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QColor, QAction, QKeySequence
+from domain.can_status import metric_name
 from domain.heater_cooler import CHANNEL_NAMES, STATE_NAMES, HeaterStatus
 
 
@@ -62,6 +63,10 @@ class ParticipantView(QWidget):
         identity_layout.addRow("Firmware", self.fw_label)
         self.channels_label = QLabel("------")
         identity_layout.addRow("Channels", self.channels_label)
+        self.identity_uid_label = QLabel("—")
+        self.identity_uid_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.identity_uid_label.setWordWrap(True)
+        identity_layout.addRow("UID", self.identity_uid_label)
         return identity
 
     def _build_channel_group(self) -> QGroupBox:
@@ -82,6 +87,14 @@ class ParticipantView(QWidget):
         self.stats_table.setColumnCount(2)
         self.stats_table.setHorizontalHeaderLabels(["Metric Name", "Value"])
         self.stats_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.stats_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.stats_status_label = QLabel("No F007 snapshot")
+        self.stats_status_label.setWordWrap(True)
+        stats_layout.addWidget(self.stats_status_label)
+        note = QLabel("F007: received board counters accumulated since its restart; "
+                      "not totals of the Studio session. RX and TX count CAN frames.")
+        note.setWordWrap(True)
+        stats_layout.addWidget(note)
         stats_layout.addWidget(self.stats_table)
 
         return stats_group
@@ -95,6 +108,21 @@ class ParticipantView(QWidget):
         self.stats_table.insertRow(row)
         self.stats_table.setItem(row, 0, QTableWidgetItem(metric_name))
         self.stats_table.setItem(row, 1, QTableWidgetItem(str(value)))
+
+    def begin_can_status(self, node):
+        if node == self.current_node_id:
+            self.stats_table.setRowCount(0)
+            self.stats_status_label.setText("F007: awaiting complete response")
+
+    def apply_can_status(self, node, result):
+        """Replace this node's snapshot; never merge separate exchanges."""
+        if node != self.current_node_id:
+            return
+        self.stats_table.setRowCount(0)
+        self.stats_status_label.setText(f"F007: {result.message}")
+        if result.ok:
+            for metric, value in result.metrics:
+                self.update_stats(metric_name(metric), value)
 
     def set_online(self, online: bool):
         self.online = online
@@ -110,9 +138,25 @@ class ParticipantView(QWidget):
         self.device_type_label.setText("------")
         self.fw_label.setText("------")
         self.channels_label.setText("------")
+        self.identity_uid_label.setText("—")
         self.current_node_id = self.default_node_id
+        self._stats_identity = None
+        self.stats_table.setRowCount(0)
+        self.stats_status_label.setText("No F007 snapshot")
+        for cell in getattr(self, "channel_cells", ()):
+            cell.state_label.setText("No channel reply")
+            cell.state_label.setStyleSheet("")
+            cell.level.setValue(0)
+            cell.level.setStyleSheet("")
 
     def update_identity(self, info: dict):
+        identity = (info.get("addr"), info.get("uid"))
+        if identity != self._stats_identity:
+            if self._stats_identity is not None:
+                self.clear_identity()
+            self.stats_table.setRowCount(0)
+            self.stats_status_label.setText("No F007 snapshot")
+            self._stats_identity = identity
         self.set_online(True)
         addr = info.get("addr")
         if isinstance(addr, int):
@@ -124,6 +168,7 @@ class ParticipantView(QWidget):
         type_id = info.get("type_id")
         self.device_type_label.setText(f"0x{type_id:02X}" if isinstance(type_id, int) else "------")
         self.fw_label.setText(str(info.get("fw_version", "not decoded")))
+        self.identity_uid_label.setText(str(info.get("uid") or "—"))
 
         channels = info.get("channels")
         if isinstance(channels, int):
@@ -338,10 +383,8 @@ class ThermoParticipantView(ParticipantView):
                 self.set_temp(ch, None)
                 if command == 0xF006:
                     self.set_channel_unmapped(ch)
-        elif command == 0xF007 and outcome.ok:
-            from views.conductor_emulator_view import METRIC_NAMES
-            for metric, value in outcome.metrics:
-                self.update_stats(METRIC_NAMES.get(metric, str(metric)), value)
+        elif command == 0xF007:
+            self.apply_can_status(self.current_node_id, outcome)
 
         if command in (0x9010, 0x9011):
             from datetime import datetime
@@ -474,6 +517,9 @@ class ScannerView(ParticipantView):
             "border: 1px solid #D0D5DD; border-radius: 4px;"
         )
         layout.addWidget(self.scan_state_label)
+        note = QLabel("Last complete replies, not live scanner telemetry. Commands: Conductor Emulator → Control Panel.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
 
         barcode_group = QGroupBox("Last Barcode")
         barcode_layout = QVBoxLayout(barcode_group)
@@ -484,7 +530,7 @@ class ScannerView(ParticipantView):
         barcode_layout.addWidget(self.barcode_display)
         layout.addWidget(barcode_group)
 
-        stats_group = QGroupBox("Scan Statistics")
+        stats_group = QGroupBox("Completed scan replies observed by Studio")
         stats_layout = QFormLayout(stats_group)
         stats_layout.addRow("Successful scans", self.scan_success_label)
         stats_layout.addRow("Timeouts", self.scan_timeout_label)
@@ -507,7 +553,7 @@ class ScannerView(ParticipantView):
 
     def clear_identity(self):
         super().clear_identity()
-        self.set_scan_state("IDLE", False)
+        self.set_scan_state("No scanner state received", False)
         self.barcode_display.clear()
         self.scan_success_label.setText("0")
         self.scan_timeout_label.setText("0")
@@ -554,13 +600,17 @@ class LldView(ParticipantView):
             "border: 1px solid #D0D5DD; border-radius: 4px;"
         )
         layout.addWidget(self.state_label)
+        note = QLabel("Frequencies/state come from complete 0x0701 replies; a complete 0x0704 reports a touch. "
+                      "No response is displayed as unknown, not zero.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
 
         form = QFormLayout()
         form.addRow("F1 (игла)", self.f1_label)
         form.addRow("F2 (опора)", self.f2_label)
         form.addRow("F_diff", self.f_diff_label)
         form.addRow("Baseline", self.baseline_label)
-        form.addRow("Touch events", self.touch_count_label)
+        form.addRow("Touch events observed by Studio", self.touch_count_label)
         layout.addLayout(form)
 
         self.layout().addWidget(group)
@@ -597,9 +647,7 @@ class LldView(ParticipantView):
 
     def clear_identity(self):
         super().clear_identity()
-        self.set_lld_state("IDLE", False)
-        self.update_f1(0)
-        self.update_f2(0)
-        self.update_f_diff(0)
-        self.update_baseline(0)
+        self.set_lld_state("No LLD state received", False)
+        for label in (self.f1_label, self.f2_label, self.f_diff_label, self.baseline_label):
+            label.setText("—")
         self.touch_count_label.setText("0")

@@ -1,19 +1,25 @@
 import sys
 import asyncio
 import logging
+import time
+from dataclasses import replace
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 from qasync import QEventLoop
 
 from application.conductor_emulator_service import ConductorEmulatorService
 from application.host_emulator_service import HostEmulatorService
+from application.health_monitor import HealthMonitor
 from domain.adapter_models import AdapterCanState
 from core.discovery import DiscoveryManager
 from domain.heater_cooler import HEATER_COMMANDS, parse_heater_exchange
 from domain.thermo import ThermoExchange, parse_thermo_exchange
-from domain.fluidics import parse_fluidics_service
+from domain.common_services import SERVICES, PassiveServiceFilter, ServiceResult, parse_service_exchange
 from domain.sensor import SensorTransaction, SEARCH, READ_STATE, SET_MASK, GET_MASK
+from domain.motion import MOTION_COMMANDS, motion_request
 from views.main_window import MainWindow
 from views.log_console import LogHandler
+from views.executor_log import format_service_result
 from domain.dds240_decoder import (
     decode_frame,
     CAN_ADDR_BROADCAST,
@@ -33,13 +39,18 @@ class AppController:
         self.window = None
         self._scan_task = None
         self._seq_poll_task = None
-        self._scanner_data_buf = bytearray()
-        self._lld_status_buf = bytearray()
+        self._domain_observers = {}
         self._heater_pending = set()
         self._thermo_pending = set()
         self._sensor_pending = set()
         self._sensor_unresolved = {}
         self._sensor_readback_expected = {}
+        self._passive_service_filter = PassiveServiceFilter()
+        self.health_monitor = HealthMonitor()
+        self._health_task = None
+        self._health_domain_pending = {}
+        self._generic_pending = 0
+        self._health_clock_ms = lambda: int(time.monotonic() * 1000)
 
     def set_window(self, window):
         self.window = window
@@ -48,6 +59,11 @@ class AppController:
         self.window.conductor_emulator_view.system_scan_requested.connect(self.handle_scan)
         self.window.conductor_emulator_view.sequential_poll_requested.connect(self.handle_sequential_poll)
         self.window.conductor_emulator_view.emulator_command_requested.connect(self.handle_emulator_command)
+        self.window.conductor_emulator_view.motion_command_requested.connect(self.handle_emulator_command)
+        self.window.conductor_emulator_view.health_poll_toggled.connect(self._set_health_polling)
+        self._health_timer = QTimer(window)
+        self._health_timer.setInterval(100)
+        self._health_timer.timeout.connect(self._health_tick)
         self.window.can_workbench_view.service.add_frame_listener(self.handle_can_frame_for_fluidics)
 
         # Host emulator connections
@@ -56,6 +72,97 @@ class AppController:
         self.window.host_emulator_view.command_requested.connect(self.handle_host_command)
         self.host_emulator.log_received.connect(self.window.host_emulator_view.append_log)
         self.host_emulator.state_changed.connect(self.window.host_emulator_view.set_connected_state)
+
+    def _set_health_polling(self, enabled):
+        now = self._health_clock_ms()
+        self._sync_health_inventory(now)
+        if enabled:
+            self.health_monitor.start(now)
+        else:
+            self.health_monitor.stop()
+        timer = getattr(self, "_health_timer", None)
+        if timer is not None:
+            timer.start() if enabled else timer.stop()
+        self.window.conductor_emulator_view.render_health(self.health_monitor, now)
+
+    def _sync_health_inventory(self, now):
+        previous = self.health_monitor.clients.copy()
+        self.health_monitor.sync(self.discovery.discovered_nodes, now)
+        for node, client in previous.items():
+            if self.health_monitor.clients.get(node) is not client:
+                self._health_domain_pending.pop(node, None)
+
+    def _health_blocked_reason(self):
+        if self.window.conductor_emulator_view.mock_mode_enabled():
+            return "Mock mode: запросы не отправляются"
+        if any(task is not None and not task.done() for task in (self._scan_task, self._seq_poll_task)):
+            return "Отложен: выполняется discovery"
+        if self._thermo_pending or self._sensor_pending or self._heater_pending or self._generic_pending:
+            return "Отложен: выполняется команда"
+        if self.conductor_emulator._exchange_lock.locked():
+            return "Отложен: транспорт занят"
+        for dialog in self.window.conductor_emulator_view._active_dialogs.values():
+            if dialog.info.get("type_id") == 2 and dialog._thermo_workflow_active():
+                return "Отложен: операция Thermo"
+        return ""
+
+    def _health_tick(self):
+        if not self.health_monitor.enabled:
+            return
+        now = self._health_clock_ms()
+        self._sync_health_inventory(now)
+        if self.health_monitor.enabled and (self._health_task is None or self._health_task.done()):
+            # Selection and claiming the transport happen in the same coroutine
+            # turn, so a queued foreground operation can win before selection.
+            self._health_task = asyncio.create_task(self._run_health_poll())
+        self.window.conductor_emulator_view.render_health(self.health_monitor, now)
+
+    async def _run_health_poll(self):
+        monitor = self.health_monitor
+        blocked_nodes = {node: f"Отложен: команда 0x{cmd:04X} без DONE/NACK"
+                         for node, cmd in self._health_domain_pending.items()}
+        blocked_nodes.update({node: "Отложен: Sensor SEARCH без терминального ответа"
+                              for node in self._sensor_unresolved})
+        client = monitor.take_due(self._health_clock_ms(), self._health_blocked_reason(), blocked_nodes)
+        if client is None:
+            return
+        outcome = ServiceResult(False, "Запрос не завершён")
+        node = client.node
+        try:
+            workbench = self.window.can_workbench_view
+            if not workbench.apply_current_config():
+                raise ValueError("Invalid CAN configuration")
+            config = workbench.service.config
+            error = self._scan_readiness_error(workbench.service.get_adapter_snapshot(), config)
+            if error:
+                raise ValueError(error)
+            for view in self.window.participant_views.values():
+                view.begin_can_status(node)
+            result = await self._capture_panel_command(
+                self.conductor_emulator.send_command, node, 0xF007, 0,
+                config.interface, node, 0xF007, 0, 0,
+                window_ms=1000, complete_response=True)
+            entries = self._record_active_command_frames(result.frames)
+            if workbench.auto_file_logging_enabled():
+                workbench.append_auto_file_entries(entries)
+            self._emit_panel_exchange(node, result.frames)
+            outcome = parse_service_exchange(result.frames, node, 0xF007)
+            if not result.ok:
+                outcome = replace(outcome, ok=False, message=f"Exchange failed: {result.error}")
+        except asyncio.CancelledError:
+            outcome = ServiceResult(False, "Проверка прервана при завершении приложения")
+            raise
+        except Exception as exc:
+            outcome = ServiceResult(False, str(exc))
+            logging.exception("Background F007 failed for 0x%02X", node)
+        finally:
+            monitor.finish(client, outcome, self._health_clock_ms())
+            if monitor.clients.get(node) is client:
+                for view in self.window.participant_views.values():
+                    view.apply_can_status(node, outcome)
+            self.window.conductor_emulator_view.command_result_received.emit(
+                node, format_service_result(0xF007, outcome))
+            self.window.conductor_emulator_view.render_health(monitor, self._health_clock_ms())
 
     def _thermo_poll_allowed(self, node):
         # Local arbitration only: Studio has no MCU READY/safety/job runtime.
@@ -259,6 +366,7 @@ class AppController:
 
         entries = []
         for raw in frames:
+            self._observe_health_domain_transaction(decode_frame(raw))
             entries.append(
                 self.window.can_workbench_view.service.record_frame(
                     raw,
@@ -267,6 +375,17 @@ class AppController:
                 )
             )
         return tuple(entries)
+
+    def _observe_health_domain_transaction(self, decoded):
+        fields = decoded.id_fields
+        if fields is None:
+            return
+        if (fields.src == CAN_ADDR_CONDUCTOR and decoded.frame_type == "COMMAND"
+                and decoded.command_code not in SERVICES and decoded.command_code is not None):
+            self._health_domain_pending[fields.dst] = decoded.command_code
+        elif (fields.dst == CAN_ADDR_CONDUCTOR and decoded.frame_type in ("DONE", "NACK")
+              and self._health_domain_pending.get(fields.src) == decoded.command_code):
+            self._health_domain_pending.pop(fields.src, None)
 
     def _scan_readiness_error(self, snapshot, config):
         state = snapshot.state
@@ -282,6 +401,18 @@ class AppController:
                 f"{state.bitrate}, expected {config.bitrate}"
             )
         return ""
+
+    async def _capture_panel_command(self, sender, node, command, param, *args, **kwargs):
+        monitor = getattr(self.window.can_workbench_view.service, "monitor", None)
+        owner = (self._passive_service_filter.expect(node, command, param)
+                 if command in SERVICES and getattr(monitor, "is_running", False) else None)
+        try:
+            result = await sender(*args, **kwargs)
+        except BaseException:
+            self._passive_service_filter.cancel(owner)
+            raise
+        self._passive_service_filter.capture_complete(owner, result.frames)
+        return result
 
     def _emit_panel_exchange(self, node_id, frames, reply_node=None):
         """Publish only this participant's capture, in wire order."""
@@ -299,6 +430,76 @@ class AppController:
         self.window.discovery.update_nodes(nodes)
         self.window.conductor_emulator_view.update_responders(nodes)
         self.window.update_participants_from_nodes(nodes)
+        now = self._health_clock_ms()
+        self._sync_health_inventory(now)
+        self.window.conductor_emulator_view.render_health(self.health_monitor, now)
+
+    def _apply_common_service_effects(self, node, command, outcome, param=0):
+        """Same identity, UID, address and reset effects for every executor.
+
+        A successful reset invalidates the previous inventory confirmation;
+        neither DONE nor old snapshots prove the restarted node's identity.
+        """
+        if not outcome.ok:
+            return outcome
+        panel = self.window.conductor_emulator_view
+        if command == 0xF001 and getattr(outcome, "identity", None) is not None:
+            from application.conductor_emulator_service import ROLE_BY_DEVICE_TYPE
+            info = dict(outcome.identity)
+            info["role"] = ROLE_BY_DEVICE_TYPE.get(info["type_id"], "no local label")
+            self.discovery.discovered_nodes[node] = info
+            self._apply_scan_nodes(self.discovery.discovered_nodes)
+            return outcome
+        if command == 0xF004 and outcome.uid is not None:
+            info = self.discovery.discovered_nodes.get(node)
+            if info is not None:
+                info["uid"] = outcome.uid.hex().upper()
+                self._apply_scan_nodes(self.discovery.discovered_nodes)
+            return outcome
+        if command == 0xF005:
+            info = self.discovery.discovered_nodes.pop(node, None)
+            if info is not None:
+                info = dict(info, addr=param)
+                self.discovery.discovered_nodes[param] = info
+                dialog = panel._active_dialogs.pop(node, None)
+                if dialog is not None:
+                    dialog.invalidate_tmc_diagnostics()
+                    dialog._node_before_readdress = node
+                    dialog.node_id, dialog.info = param, info
+                    dialog._thermo_requested_param = param
+                    dialog.poll_checkbox.setChecked(False)
+                    if hasattr(dialog, "temp_poll_checkbox"):
+                        dialog.temp_poll_checkbox.setChecked(False)
+                    dialog.setWindowTitle(f"Control Panel: Node 0x{param:02X} ({info.get('role', '')})")
+                    panel._active_dialogs[param] = dialog
+                panel._last_commands.pop(node, None)
+                panel._last_params_global.pop(node, None)
+                self._sensor_unresolved.pop(node, None)
+                self._sensor_readback_expected.pop(node, None)
+                self._health_domain_pending.pop(node, None)
+                self._domain_observers.pop(node, None)
+                self._apply_scan_nodes(self.discovery.discovered_nodes)
+            return outcome
+        if command not in (0xF002, 0xF006):
+            return outcome
+        dialog = panel._active_dialogs.get(node)
+        if dialog is not None:
+            dialog.begin_reset_feedback(command)
+            dialog.poll_checkbox.setChecked(False)
+            dialog.poll_timer.stop()
+            if hasattr(dialog, "sensor_configuration"):
+                dialog.sensor_configuration.set_confirmed_mask(None)
+            if hasattr(dialog, "temp_poll_checkbox"):
+                dialog.temp_poll_checkbox.setChecked(False)
+        self._sensor_unresolved.pop(node, None)
+        self._sensor_readback_expected.pop(node, None)
+        self._health_domain_pending.pop(node, None)
+        self._domain_observers.pop(node, None)
+        panel._last_commands.pop(node, None)
+        panel._last_params_global.pop(node, None)
+        self.discovery.discovered_nodes.pop(node, None)
+        self._apply_scan_nodes(self.discovery.discovered_nodes)
+        return replace(outcome, message=f"{outcome.message}; rescan required")
 
     def handle_node_selected(self, addr):
         self.selected_addr = addr
@@ -307,7 +508,15 @@ class AppController:
             self.window.select_participant_for_info(addr, info)
             self.window.statusBar().showMessage(f"Selected Node: 0x{addr:02X}")
 
-    def handle_emulator_command(self, node_id, cmd_code, channel, param):
+    def handle_emulator_command(self, node_id, cmd_code, channel, param, motion_speed=None):
+        if cmd_code in MOTION_COMMANDS:
+            try:
+                if self.discovery.discovered_nodes.get(node_id, {}).get("type_id") != 1:
+                    raise ValueError("Motion DeviceType is not confirmed")
+                motion_request(node_id, cmd_code, channel, param, motion_speed)
+            except ValueError as exc:
+                self.window.conductor_emulator_view.command_result_received.emit(node_id, f"NOT SENT: {exc}")
+                return
         if self.discovery.discovered_nodes.get(node_id, {}).get("type_id") == 0x08:
             self._start_sensor_command(node_id, cmd_code, channel, param)
             return
@@ -332,7 +541,8 @@ class AppController:
                 self._heater_result(node_id, "Exchange in progress; command not sent.")
                 return
             self._heater_pending.add(node_id)
-        asyncio.create_task(self._run_command_guarded(node_id, cmd_code, channel, param, is_heater))
+        self._generic_pending += 1
+        asyncio.create_task(self._run_command_guarded(node_id, cmd_code, channel, param, is_heater, motion_speed))
 
     def _start_sensor_command(self, node, command, resource, param):
         view = self.window.sensor_view
@@ -373,6 +583,7 @@ class AppController:
         view = self.window.sensor_view
         outcome = transaction
         message = ""
+        streamed_search_samples = 0
         try:
             workbench = self.window.can_workbench_view
             if not workbench.apply_current_config():
@@ -383,29 +594,45 @@ class AppController:
                 raise ValueError(error)
 
             def on_frame(raw):
+                nonlocal streamed_search_samples
                 # This callback runs on the Qt/asyncio loop, not the socket thread.
                 entries = self._record_active_command_frames((raw,))
                 if workbench.auto_file_logging_enabled():
                     workbench.append_auto_file_entries(entries)
-                self._emit_panel_exchange(node, (raw,), transaction.param if command == 0xF005 else None)
+                if command not in SERVICES:
+                    self._emit_panel_exchange(node, (raw,), transaction.param if command == 0xF005 else None)
+                previous_count = transaction.data_count
                 if transaction.feed(raw) and not transaction.error:
-                    if command == SEARCH and transaction.snapshot is not None and view.current_node_id == node:
+                    if (command == SEARCH and transaction.data_count > previous_count
+                            and transaction.snapshot is not None and view.current_node_id == node):
                         view.show_snapshot(transaction.snapshot)
+                        streamed_search_samples = transaction.data_count
                     view.exchange_label.setText(f"0x{command:04X}: {transaction.message}")
 
-            result = await self.conductor_emulator.send_sensor_command(
+            result = await self._capture_panel_command(
+                self.conductor_emulator.send_sensor_command, node, command, transaction.param,
                 config.interface, node, command, transaction.resource, transaction.param,
                 window_ms=capture_window_ms if command == SEARCH else 1500,
                 on_frame=on_frame)
+            if command in SERVICES:
+                self._emit_panel_exchange(node, result.frames, transaction.param if command == 0xF005 else None)
             # Validate the complete capture as well; never rely on passive-monitor
             # scheduling or publish a successful result based on transport alone.
             outcome = SensorTransaction(node, command, transaction.resource, transaction.param)
             for raw in result.frames:
+                previous_count = outcome.data_count
                 outcome.feed(raw)
+                if (command == SEARCH and not outcome.error
+                        and outcome.data_count > previous_count
+                        and outcome.data_count > streamed_search_samples
+                        and outcome.snapshot is not None and view.current_node_id == node):
+                    view.show_snapshot(outcome.snapshot)
             message = outcome.error or (outcome.message if outcome.terminal else
                        "Capture window ended without DONE/NACK; executor completion unknown")
             if not result.ok:
                 message = f"Exchange failed: {result.error}; {message}"
+                if command in SERVICES:
+                    outcome.fail(message)
             if command == SEARCH and result.frames and not outcome.terminal:
                 self._sensor_unresolved[node] = outcome
             if outcome.ok:
@@ -417,36 +644,31 @@ class AppController:
                         message = f"RAM readback mismatch: requested 0x{expected:08X}, returned 0x{outcome.mask:08X}"
                     else:
                         message = f"DONE; RAM readback verified: 0x{outcome.mask:08X}"
-                if outcome.snapshot is not None:
+                if outcome.snapshot is not None and command != SEARCH:
                     view.show_snapshot(outcome.snapshot)
-                if command == 0xF001:
-                    self.discovery.discovered_nodes[node] = outcome.identity
-                    self._apply_scan_nodes(self.discovery.discovered_nodes)
-                elif command == 0xF005:
-                    info = dict(self.discovery.discovered_nodes.pop(node), addr=transaction.param)
-                    self.discovery.discovered_nodes[transaction.param] = info
-                    panel = self.window.conductor_emulator_view
-                    dialog = panel._active_dialogs.pop(node, None)
-                    if dialog is not None:
-                        dialog.node_id, dialog.info = transaction.param, info
-                        dialog.setWindowTitle(f"Control Panel: Node 0x{transaction.param:02X} (Sensors)")
-                        panel._active_dialogs[transaction.param] = dialog
-                    self._apply_scan_nodes(self.discovery.discovered_nodes)
-                elif command in (0xF002, 0xF006):
-                    self._sensor_unresolved.pop(node, None)
-                    self.discovery.discovered_nodes.pop(node, None)
-                    self._apply_scan_nodes(self.discovery.discovered_nodes)
-                    message += "; rescan required"
+                if command in SERVICES:
+                    message = self._apply_common_service_effects(
+                        node, command, outcome.service_result, transaction.param).message
         except Exception as exc:
             logging.exception("Sensor exchange failed")
             message = str(exc)
+            if command in SERVICES:
+                outcome.fail(message)
             # Preserve uncertainty if a search may already have been transmitted.
             if command == SEARCH and transaction.ack and not transaction.terminal:
                 self._sensor_unresolved[node] = transaction
         finally:
             self._sensor_pending.discard(node)
             view.apply_result(outcome, f"0x{command:04X}: {message}", node in self._sensor_unresolved)
-            self.window.conductor_emulator_view.command_result_received.emit(node, message)
+            dialog = getattr(self.window.conductor_emulator_view, "_active_dialogs", {}).get(node)
+            if dialog is not None and hasattr(dialog, "sensor_configuration"):
+                if command == SET_MASK or (command == GET_MASK and outcome.ok):
+                    dialog.sensor_configuration.set_confirmed_mask(
+                        outcome.mask if command == GET_MASK and outcome.ok else None)
+            summary = (format_service_result(command, replace(outcome.service_result, message=message,
+                       ok=outcome.ok and not outcome.error)) if command in SERVICES else message)
+            reply_node = transaction.param if command == 0xF005 and outcome.ok else node
+            self.window.conductor_emulator_view.command_result_received.emit(reply_node, summary)
             self.window.statusBar().showMessage(f"Sensors 0x{node:02X}: {message}")
         if outcome.ok and command == SET_MASK:
             # SET confirms application, while GET supplies independent readback.
@@ -485,20 +707,38 @@ class AppController:
         self.window.statusBar().showMessage(message)
         logging.info("Heater/Cooler 0x%02X: %s", node_id, message)
 
-    async def _run_command_guarded(self, node_id, cmd_code, channel, param, is_heater):
+    async def _run_command_guarded(self, node_id, cmd_code, channel, param, is_heater, motion_speed=None):
         try:
-            await self._run_emulator_command(node_id, cmd_code, channel, param)
+            options = {"motion_speed": motion_speed} if cmd_code in MOTION_COMMANDS else {}
+            await self._run_emulator_command(node_id, cmd_code, channel, param, **options)
         except Exception as exc:
             logging.exception("Executor command failed")
-            if is_heater:
+            if cmd_code in SERVICES:
+                self._notify_diagnostic_result(node_id, cmd_code, param, ServiceResult(False, f"Exchange failed: {exc}"))
+                message = format_service_result(cmd_code, ServiceResult(False, f"Exchange failed: {exc}"))
+                self.window.conductor_emulator_view.command_result_received.emit(node_id, message)
+                self.window.statusBar().showMessage(message)
+            elif is_heater:
                 self._heater_result(node_id, f"Command failed: {exc}")
         finally:
+            self._generic_pending = max(0, self._generic_pending - 1)
             if is_heater:
                 self._heater_pending.discard(node_id)
 
-    async def _run_emulator_command(self, node_id, cmd_code, channel, param):
+    def _notify_diagnostic_result(self, node, command, param, result):
+        if command in (0xF020, 0xF021):
+            self.window.conductor_emulator_view.diagnostic_exchange_completed.emit(node, command, param, result)
+
+    async def _run_emulator_command(self, node_id, cmd_code, channel, param, motion_speed=None):
+        if self.window.conductor_emulator_view.mock_mode_enabled():
+            message = "Mock discovery only: commands are not sent."
+            self.window.conductor_emulator_view.command_result_received.emit(node_id, message)
+            self.window.statusBar().showMessage(message)
+            self._notify_diagnostic_result(node_id, cmd_code, param, ServiceResult(False, message))
+            return
         if not self.window.can_workbench_view.apply_current_config():
             self.window.statusBar().showMessage("Command failed: invalid CAN config.")
+            self._notify_diagnostic_result(node_id, cmd_code, param, ServiceResult(False, "Invalid CAN config"))
             return
 
         config = self.window.can_workbench_view.service.config
@@ -506,6 +746,7 @@ class AppController:
         readiness_error = self._scan_readiness_error(snapshot, config)
         if readiness_error:
             self.window.statusBar().showMessage(f"Command failed: {readiness_error}")
+            self._notify_diagnostic_result(node_id, cmd_code, param, ServiceResult(False, readiness_error))
             return
 
         self.window.statusBar().showMessage(
@@ -530,9 +771,20 @@ class AppController:
             heater_view.invalidate_status(affected, "awaiting GET_STATUS")
 
         is_fluidics = self.discovery.discovered_nodes.get(node_id, {}).get("type_id") == 0x03
-        fluidics_service = is_fluidics and 0xF001 <= cmd_code <= 0xF007
-        options = {"window_ms": 1000, "complete_response": True} if fluidics_service else {}
-        result = await self.conductor_emulator.send_command(
+        fluidics_service = is_fluidics and cmd_code in SERVICES
+        options = ({"window_ms": 1000, "complete_response": True}
+                   if cmd_code in SERVICES else {})
+        type_id = self.discovery.discovered_nodes.get(node_id, {}).get("type_id")
+        if cmd_code not in SERVICES and type_id in (5, 6):
+            window_ms = ((param or 4) * 1000 + 1000 if cmd_code == 0x0601 else (4000 if cmd_code in (0x0603, 0x0604) else 1000))
+            options = {"window_ms": window_ms, "complete_response": True}
+        if cmd_code == 0xF007:
+            for view in self.window.participant_views.values():
+                view.begin_can_status(node_id)
+        if cmd_code in MOTION_COMMANDS:
+            options["motion_speed"] = motion_speed
+        result = await self._capture_panel_command(
+            self.conductor_emulator.send_command, node_id, cmd_code, param,
             config.interface, node_id, cmd_code, channel, param, **options)
         
         logged_entries = self._record_active_command_frames(result.frames)
@@ -541,32 +793,86 @@ class AppController:
             # that monitor is absent, avoiding duplicate channel updates.
             for entry in logged_entries:
                 self._handle_fluidics_frames(entry.decoded.id_fields, entry.decoded, entry.raw)
+        monitor = getattr(self.window.can_workbench_view.service, "monitor", None)
+        if (result.ok and cmd_code not in SERVICES and
+                self.discovery.discovered_nodes.get(node_id, {}).get("type_id") in (5, 6)
+                and not getattr(monitor, "is_running", False)):
+            for raw in result.frames:
+                decoded = decode_frame(raw)
+                self._handle_scanner_frames(decoded.id_fields, decoded, raw)
+                self._handle_lld_frames(decoded.id_fields, decoded, raw)
         if self.window.can_workbench_view.auto_file_logging_enabled():
             self.window.can_workbench_view.append_auto_file_entries(logged_entries)
 
         # Typed panels consume one ordered capture before their parsed summary.
         # Legacy panels retain Listen for responses to long-running commands;
         # without Listen they can still display the captured immediate response.
-        if is_heater:
+        if is_heater or cmd_code in SERVICES:
             self._emit_panel_exchange(node_id, result.frames, param if cmd_code == 0xF005 else None)
         else:
             self._emit_panel_exchange(node_id, tuple(entry.raw for entry in logged_entries),
                                       param if cmd_code == 0xF005 else None)
 
+        if cmd_code in (0x0603, 0x0604):
+            from domain.scanner import format_scanner_revision_capture, format_scanner_beep_capture
+            from domain.observed_domain import ObservedDomainReply
+            observer = ObservedDomainReply(node_id, (cmd_code,))
+            revision_result = None
+            for raw in result.frames:
+                observed = observer.feed(decode_frame(raw))
+                if observed is not None:
+                    revision_result = observed
+            if revision_result is not None:
+                formatter = format_scanner_beep_capture if cmd_code == 0x0604 else format_scanner_revision_capture
+                message = (formatter(revision_result.payload)
+                           if revision_result.ok else revision_result.message)
+                self.window.conductor_emulator_view.command_result_received.emit(node_id, message)
+
+        service_outcome = None
+        if cmd_code in SERVICES:
+            info = self.discovery.discovered_nodes.get(node_id, {})
+            service_outcome = parse_service_exchange(result.frames, node_id, cmd_code, param,
+                                                     device_type=info.get("type_id"),
+                                                     channels=info.get("channels"))
+            if not result.ok:
+                service_outcome = replace(service_outcome, ok=False, message=f"Exchange failed: {result.error}")
+            service_outcome = self._apply_common_service_effects(node_id, cmd_code, service_outcome, param)
+            self._notify_diagnostic_result(node_id, cmd_code, param, service_outcome)
+        if cmd_code == 0xF007:
+            outcome = service_outcome
+            for view in self.window.participant_views.values():
+                view.apply_can_status(node_id, outcome)
+            message = format_service_result(cmd_code, outcome)
+            self.window.conductor_emulator_view.command_result_received.emit(node_id, message)
+            self.window.statusBar().showMessage(message)
+            return
+
+        if service_outcome is not None and not result.ok:
+            message = format_service_result(cmd_code, service_outcome)
+            self.window.conductor_emulator_view.command_result_received.emit(node_id, message)
+            self.window.statusBar().showMessage(message)
+            return
+
+        if not result.ok:
+            message = f"Exchange failed: {result.error}"
+            self.window.conductor_emulator_view.command_result_received.emit(node_id, message)
+            self.window.statusBar().showMessage(message)
+            return
+        observer = self._domain_observers.get(node_id)
+        if cmd_code not in SERVICES and observer is not None and observer.command == cmd_code:
+            message = "Capture ended without DONE/NACK; executor completion unknown"
+            self.window.conductor_emulator_view.command_result_received.emit(node_id, message)
+            self.window.statusBar().showMessage(message)
+            return
+
         if is_heater:
             if not result.ok:
                 self._heater_result(node_id, f"Exchange failed: {result.error}")
                 return
-            if cmd_code in HEATER_COMMANDS or cmd_code == 0xF007:
+            if cmd_code in HEATER_COMMANDS:
                 outcome = parse_heater_exchange(result.frames, node_id, cmd_code, channel)
                 if outcome.status is not None and heater_view.current_node_id == node_id:
                     heater_view.update_status(outcome.status)
-                if outcome.ok and outcome.metrics and heater_view.current_node_id == node_id:
-                    from views.conductor_emulator_view import METRIC_NAMES
-                    for metric, value in outcome.metrics:
-                        name = METRIC_NAMES.get(metric, f"0x{metric:04X}")
-                        heater_view.update_stats(name, value)
-                        self._heater_result(node_id, f"F007: {name} = {value}")
                 self._heater_result(node_id, f"0x{cmd_code:04X}: {outcome.message}")
                 return
 
@@ -575,37 +881,31 @@ class AppController:
             if not result.ok:
                 message = f"Exchange failed: {result.error}"
             elif fluidics_service:
-                outcome = parse_fluidics_service(result.frames, node_id, cmd_code, param)
-                message = f"0x{cmd_code:04X}: {outcome.message}"
-                if outcome.uid is not None:
-                    message += f" | UID={outcome.uid.hex().upper()}"
-                if outcome.ok and outcome.metrics:
-                    from views.conductor_emulator_view import METRIC_NAMES
-                    for metric, value in outcome.metrics:
-                        self.window.fluidics_view.update_stats(METRIC_NAMES.get(metric, str(metric)), value)
-                if outcome.ok and cmd_code == 0xF005:
-                    info = dict(self.discovery.discovered_nodes.pop(node_id))
-                    info["addr"] = param
-                    self.discovery.discovered_nodes[param] = info
-                    dialog = panel._active_dialogs.pop(node_id, None)
-                    if dialog is not None:
-                        dialog.node_id = param
-                        dialog.info = info
-                        dialog.setWindowTitle(f"Control Panel: Node 0x{param:02X} (Fluidics)")
-                        panel._active_dialogs[param] = dialog
-                    self._apply_scan_nodes(self.discovery.discovered_nodes)
-                    node_id = param
-                if outcome.ok and cmd_code in (0xF002, 0xF006):
-                    self.window.fluidics_view.invalidate_channels("reset outcome; rescan required")
+                outcome = service_outcome
+                message = format_service_result(cmd_code, outcome)
             else:
                 message = "Command sent; see ACK/NACK/DONE in the live CAN log."
                 if not self.window.can_workbench_view.service.monitor.is_running:
                     message += " Monitor is off: delayed DONE is not observed."
-            panel.command_result_received.emit(node_id, message)
+            panel.command_result_received.emit(param if cmd_code == 0xF005 and outcome.ok else node_id, message)
             self.window.statusBar().showMessage(message)
             return
 
-        self.window.statusBar().showMessage("Command sent.")
+        if service_outcome is not None:
+            message = format_service_result(cmd_code, service_outcome)
+            self.window.conductor_emulator_view.command_result_received.emit(
+                param if cmd_code == 0xF005 and service_outcome.ok else node_id, message)
+            self.window.statusBar().showMessage(message)
+        elif cmd_code in MOTION_COMMANDS:
+            message = ("Запрос передан; результат смотрите по ACK/NACK/DONE в CAN-журнале."
+                       if result.ok else f"Exchange failed: {result.error}")
+            monitor = getattr(self.window.can_workbench_view.service, "monitor", None)
+            if result.ok and not getattr(monitor, "is_running", False):
+                message += " Listen выключен: поздний DONE не наблюдается."
+            self.window.conductor_emulator_view.command_result_received.emit(node_id, message)
+            self.window.statusBar().showMessage(message)
+        else:
+            self.window.statusBar().showMessage("Command sent.")
 
     def _thermo_result(self, node, command, channel, outcome):
         self.window.conductor_emulator_view.thermo_exchange_completed.emit(
@@ -621,7 +921,10 @@ class AppController:
             error = self._scan_readiness_error(workbench.service.get_adapter_snapshot(), config)
             if error:
                 raise ValueError(error)
-            result = await self.conductor_emulator.send_command(
+            if command == 0xF007:
+                self.window.thermo_view.begin_can_status(node)
+            result = await self._capture_panel_command(
+                self.conductor_emulator.send_command, node, command, param,
                 config.interface, node, command, channel, param,
                 window_ms=2000, complete_response=True)
             entries = self._record_active_command_frames(result.frames)
@@ -635,12 +938,7 @@ class AppController:
             view = self.window.thermo_view
             if view.current_node_id == node:
                 view.apply_exchange(command, channel, outcome)
-            if outcome.ok and command == 0xF005:
-                info = self.discovery.discovered_nodes.pop(node, None)
-                if info:
-                    info = dict(info, addr=param)
-                    self.discovery.discovered_nodes[param] = info
-                    self._apply_scan_nodes(self.discovery.discovered_nodes)
+            outcome = self._apply_common_service_effects(node, command, outcome, param)
             self.window.statusBar().showMessage(f"Thermo 0x{node:02X}: {outcome.message}")
         except Exception as exc:
             logging.exception("Thermo exchange failed")
@@ -657,8 +955,11 @@ class AppController:
         if not decoded or not decoded.id_fields:
             return
 
+        self._observe_health_domain_transaction(decoded)
+
         fields = decoded.id_fields
         self._handle_sensor_late_response(raw)
+        service_copy = self._passive_service_filter.consumes(decoded)
         participant_node = fields.dst if fields.src == CAN_ADDR_CONDUCTOR else fields.src
         if self.discovery.discovered_nodes.get(participant_node, {}).get("type_id") in (0x02, 0x07, 0x08):
             # Passive traffic remains in CAN Workbench. Typed command panels
@@ -670,32 +971,11 @@ class AppController:
         # - device responses (ACK/DATA/DONE) -> shown in that device's panel (RX);
         # - directed requests from the Conductor (src=0x10), e.g. Host commands
         #   forwarded to a node -> shown in the destination node's panel (TX).
-        if fields.src != CAN_ADDR_CONDUCTOR:
+        if not service_copy and fields.src != CAN_ADDR_CONDUCTOR:
             self.window.conductor_emulator_view.device_log_received.emit(fields.src, decoded)
 
-            # F007 health-status DATA is only meaningful right after a GET_STATUS poll.
-            last_cmd = self.window.conductor_emulator_view.last_cmd_for(fields.src)
-            if (not is_heater_frame
-                    and self.discovery.discovered_nodes.get(participant_node, {}).get("type_id") not in (0x02, 0x03)
-                    and last_cmd == 0xF007
-                    and getattr(decoded, 'subtype_label', None) == 'DATA'
-                    and len(decoded.payload) == 6):
-                import struct
-                metric_id, value = struct.unpack('<HI', decoded.payload)
-                METRIC_NAMES = {
-                    1: "RX_TOTAL", 2: "TX_TOTAL", 3: "RX_Q_OVF", 4: "TX_Q_OVF",
-                    5: "DISPATCH_OVF", 6: "DROP_NOT_EXT", 7: "DROP_WRONG_DST",
-                    8: "DROP_WRONG_TYPE", 9: "DROP_WRONG_DLC", 10: "TX_MB_TOUT",
-                    11: "TX_HAL_ERR", 12: "ERR_CB", 13: "ERR_WARN", 14: "ERR_PASSIVE",
-                    15: "BUS_OFF", 16: "LAST_HAL_ERR", 17: "LAST_ESR", 18: "APP_Q_OVF"
-                }
-                if metric_id in METRIC_NAMES:
-                    m_name = METRIC_NAMES[metric_id]
-                    for view in self.window.participant_views.values():
-                        if view.current_node_id == fields.src and view.device_type != 0x07:
-                            view.update_stats(m_name, value)
         elif (
-            fields.msg_type == CAN_MSG_TYPE_COMMAND and fields.dst != CAN_ADDR_BROADCAST
+            not service_copy and fields.msg_type == CAN_MSG_TYPE_COMMAND and fields.dst != CAN_ADDR_BROADCAST
         ):
             self.window.conductor_emulator_view.device_log_received.emit(
                 fields.dst, decoded
@@ -760,144 +1040,58 @@ class AppController:
         }
         view.update_channel_state(channel, False, labels[cmd])
 
+    def _observe_domain_reply(self, view, type_id, commands, decoded):
+        from domain.observed_domain import ObservedDomainReply
+        node = view.current_node_id
+        info = self.discovery.discovered_nodes.get(node, {})
+        if info.get("type_id") != type_id:
+            return None
+        identity = (node, info.get("uid"))
+        observer = self._domain_observers.get(node)
+        if observer is None or observer.identity != identity:
+            observer = ObservedDomainReply(node, commands, identity)
+            self._domain_observers[node] = observer
+        return observer.feed(decoded)
+
     def _handle_scanner_frames(self, fields, decoded, raw):
-        SCANNER_NODE = 0x60
-
-        if fields.dst != SCANNER_NODE and fields.src != SCANNER_NODE:
+        view = self.window.scanner_view
+        result = self._observe_domain_reply(view, 5, (0x0601, 0x0602), decoded)
+        if (fields is not None and fields.src == CAN_ADDR_CONDUCTOR
+                and fields.dst == view.current_node_id and decoded.frame_type == "COMMAND"
+                and self.discovery.discovered_nodes.get(view.current_node_id, {}).get("type_id") == 5
+                and decoded.command_code in (0x0601, 0x0602)):
+            view.set_scan_state("Request sent; awaiting complete Scanner reply", False)
+        if result is None:
             return
-
-        logging.info(
-            "Scanner Frame Intercepted: src=0x%02X dst=0x%02X type=%s cmd=0x%04X data=%s",
-            fields.src,
-            fields.dst,
-            decoded.frame_type,
-            decoded.command_code or 0,
-            raw.data.hex(),
-        )
-
-        # COMMAND sent TO scanner node
-        if fields.dst == SCANNER_NODE and decoded.frame_type == "COMMAND":
-            cmd = decoded.command_code
-            if cmd == 0x0601:
-                self.window.scanner_view.set_scan_state("SCANNING", True)
-                self._scanner_data_buf = bytearray()
-            elif cmd == 0x0602:
-                pass
-
-        # ACK from scanner
-        elif fields.src == SCANNER_NODE and decoded.frame_type == "ACK":
-            pass
-
-        # DATA from scanner (barcode fragments)
-        elif fields.src == SCANNER_NODE and getattr(decoded, 'subtype_label', None) == 'DATA':
-            if decoded.payload:
-                self._scanner_data_buf.extend(decoded.payload)
-
-        # DONE from scanner
-        elif fields.src == SCANNER_NODE and decoded.frame_type == "DONE":
-            cmd = decoded.command_code
-            if cmd == 0x0601:
-                if self._scanner_data_buf:
-                    try:
-                        barcode_text = self._scanner_data_buf.decode('ascii', errors='replace').strip('\x00')
-                        self.window.scanner_view.show_barcode(barcode_text)
-                        self.window.scanner_view.update_scan_stats(success=1)
-                    except Exception:
-                        self.window.scanner_view.show_barcode(self._scanner_data_buf.hex())
-                        self.window.scanner_view.update_scan_stats(success=1)
-                self.window.scanner_view.set_scan_state("DATA_READY", False)
-                self._scanner_data_buf = bytearray()
-            elif cmd == 0x0602:
-                if self._scanner_data_buf:
-                    try:
-                        barcode_text = self._scanner_data_buf.decode('ascii', errors='replace').strip('\x00')
-                        self.window.scanner_view.show_barcode(barcode_text)
-                    except Exception:
-                        self.window.scanner_view.show_barcode(self._scanner_data_buf.hex())
-                self.window.scanner_view.set_scan_state("IDLE", False)
-                self._scanner_data_buf = bytearray()
-
-        # NACK from scanner
-        elif fields.src == SCANNER_NODE and decoded.frame_type == "NACK":
-            error_code = getattr(decoded, 'error_code', None)
-            cmd = decoded.command_code
-            self.window.scanner_view.set_scan_state("ERROR", False)
-            if error_code == 0xE600:
-                self.window.scanner_view.show_barcode("NACK: NO_DATA")
-                self.window.scanner_view.update_scan_stats(error=1)
-            elif error_code == 0xE603:
-                self.window.scanner_view.show_barcode("NACK: TIMEOUT")
-                self.window.scanner_view.update_scan_stats(timeout=1)
-            elif error_code == 0xE601:
-                self.window.scanner_view.show_barcode("NACK: HARDWARE ERROR")
-                self.window.scanner_view.update_scan_stats(error=1)
-            elif error_code == 0xE602:
-                self.window.scanner_view.show_barcode("NACK: COMM ERROR")
-                self.window.scanner_view.update_scan_stats(error=1)
-            else:
-                self.window.scanner_view.show_barcode(f"NACK: 0x{error_code:04X}" if error_code else "NACK")
-                self.window.scanner_view.update_scan_stats(error=1)
-            self._scanner_data_buf = bytearray()
+        if result.ok:
+            view.show_barcode(result.payload.decode("ascii"))
+            view.set_scan_state("Last complete barcode reply", False)
+            if result.command == 0x0601:
+                view.update_scan_stats(success=1)
+        else:
+            view.set_scan_state(result.message, False)
+            view.update_scan_stats(timeout=1 if result.error_code == 0xE603 else 0,
+                                   error=0 if result.error_code == 0xE603 else 1)
 
     def _handle_lld_frames(self, fields, decoded, raw):
-        LLD_NODE = 0x70
-
-        if fields.dst != LLD_NODE and fields.src != LLD_NODE:
+        import struct
+        view = self.window.lld_view
+        result = self._observe_domain_reply(view, 6, (0x0701, 0x0702, 0x0703), decoded)
+        if result is None:
             return
-
-        # COMMAND sent TO lld node
-        if fields.dst == LLD_NODE and decoded.frame_type == "COMMAND":
-            cmd = decoded.command_code
-            if cmd == 0x0701:
-                self._lld_status_buf = bytearray()
-            elif cmd == 0x0702:
-                self.window.lld_view.set_lld_state("ARMED", True)
-            elif cmd == 0x0703:
-                self.window.lld_view.set_lld_state("IDLE", False)
-
-        # ACK from lld
-        elif fields.src == LLD_NODE and decoded.frame_type == "ACK":
-            pass
-
-        # DATA from lld (GET_STATUS fragments or TOUCH_EVENT payload)
-        elif fields.src == LLD_NODE and getattr(decoded, 'subtype_label', None) == 'DATA':
-            if decoded.payload:
-                self._lld_status_buf.extend(decoded.payload)
-
-        # DONE from lld — correlation via cmd_code
-        elif fields.src == LLD_NODE and decoded.frame_type == "DONE":
-            import struct
-            cmd = decoded.command_code
-            payload = self._lld_status_buf
-            if cmd == 0x0704:
-                f_diff = struct.unpack_from("<i", payload, 0)[0] if len(payload) >= 4 else 0
-                self.window.lld_view.show_touch_event(f_diff)
-            elif cmd == 0x0701:
-                # DATA-контракт 0x0701 (17 Б): f1_hz(4) + f2_hz(4) + f_diff_hz(4) +
-                #                               baseline_hz(4) + state(1), все int32 LE
-                if len(payload) >= 17:
-                    f1 = struct.unpack_from("<i", payload, 0)[0]
-                    f2 = struct.unpack_from("<i", payload, 4)[0]
-                    f_diff = struct.unpack_from("<i", payload, 8)[0]
-                    baseline = struct.unpack_from("<i", payload, 12)[0]
-                    state = payload[16]
-                else:
-                    f1 = f2 = f_diff = baseline = 0
-                    state = 0
-                self.window.lld_view.update_f1(f1)
-                self.window.lld_view.update_f2(f2)
-                self.window.lld_view.update_f_diff(f_diff)
-                self.window.lld_view.update_baseline(baseline)
-                self.window.lld_view.set_lld_state_from_int(state)
-            self._lld_status_buf = bytearray()
-
-        # NACK from lld
-        elif fields.src == LLD_NODE and decoded.frame_type == "NACK":
-            error_code = getattr(decoded, 'error_code', None)
-            if error_code == 0xE702:
-                self.window.lld_view.set_lld_state("BUSY", True)
-            elif error_code == 0xE700:
-                self.window.lld_view.set_lld_state("NO_DATA", False)
+        if not result.ok:
+            view.set_lld_state(result.message, False)
+        elif result.command == 0x0701:
+            f1, f2, difference, baseline, state = struct.unpack("<iiiiB", result.payload)
+            view.update_f1(f1)
+            view.update_f2(f2)
+            view.update_f_diff(difference)
+            view.update_baseline(baseline)
+            view.set_lld_state_from_int(state)
+        elif result.command == 0x0704:
+            view.show_touch_event(struct.unpack_from("<i", result.payload)[0])
+        else:
+            view.set_lld_state(f"0x{result.command:04X} DONE; read 0x0701 for state", False)
 
 async def main():
     app = QApplication(sys.argv)
