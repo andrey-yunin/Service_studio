@@ -30,7 +30,7 @@ UART_PROFILES = MappingProxyType({
         UartBlock(SCANNER_UART_RX_BLOCK, SCANNER_UART_RX_SCHEMA, "SCANNER_UART_RX", format_scanner_uart_rx),
         UartBlock(SCANNER_UART_TX_BLOCK, SCANNER_UART_TX_SCHEMA, "SCANNER_UART_TX_START", format_scanner_uart_tx, False),
     )),
-    1: UartProfile((0,), (
+    1: UartProfile((0, 2, 6), (  # legacy index0; UART1 index2 and UART2 index6
         UartBlock(MOTION_TMC_BLOCK, MOTION_TMC_SCHEMA, "MOTION_TMC", format_tmc_diagnostics),
         UartBlock(MOTION_UART_TRACE_BLOCK, 1, "UART-трасса", format_uart_trace, False),
     )),

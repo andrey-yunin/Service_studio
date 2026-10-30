@@ -112,7 +112,7 @@ def format_uart_trace(records, motor_id):
     rx = b"".join(v[i].to_bytes(4, "little") for i in (9, 10, 11))[:rx_len]
     statuses = {0: "HAL_OK", 1: "HAL_ERROR", 2: "HAL_BUSY", 3: "HAL_TIMEOUT", 255: "не выполнялось"}
     lines = [f"UART motor_id {motor_id}: последний завершённый обмен №{v[1]}",
-             f"Адрес {addr}; регистр 0x{reg:02X}; {'запись' if write else 'чтение'}; {v[5]} мс",
+             f"USART{1 if motor_id < 4 else 2}; адрес {addr}; регистр 0x{reg:02X}; {'запись' if write else 'чтение'}; {v[5]} мс",
              f"TX запрос ({tx_len} байт): {tx.hex(' ').upper()}",
              f"Запуск приёма: {statuses[arm]}; передача HAL: {statuses[sent]}",
              f"RX ({rx_len} байт): {rx.hex(' ').upper() if rx else 'нет принятых байтов'}",

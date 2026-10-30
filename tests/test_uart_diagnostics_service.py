@@ -88,3 +88,18 @@ def test_send_exception_finishes_session():
     service.start(0x20,1)
     assert not service.busy and service.state.status == 'error'
     assert 'adapter unavailable' in service.state.message
+
+
+@pytest.mark.parametrize("index", [2, 6])
+def test_each_uart_uses_selected_motor_for_both_blocks(index):
+    service, sent, states = make()
+    assert service.start(0x20, 1, index)
+    deliver(service, 0x20, 0xF020, 0, CAPS)
+    summary = (struct.pack('<HI', 1, index),) + SUMMARY[1:]
+    assert sent[-1] == (0x20, 0xF021, 0, (index << 16) | 0xD103)
+    assert not deliver(service, 0x20, 0xF021, 0xD103, SUMMARY)
+    deliver(service, 0x20, 0xF021, (index << 16) | 0xD103, summary)
+    assert sent[-1] == (0x20, 0xF021, 0, (index << 16) | 0xD106)
+    deliver(service, 0x20, 0xF021, (index << 16) | 0xD106, TRACE)
+    assert service.state.status == 'complete'
+    assert f'motor_id {index}' in service.state.blocks[0].text
