@@ -84,3 +84,11 @@ def test_revision_action_reaches_board_and_formats_device_log(monitoring):
     asyncio.run(run())
     assert "REPLY_REVISION: 'REV-TEST'" in dialog.console.toPlainText()
     dialog.close(); view.close()
+
+@pytest.mark.parametrize("status", [4, 0x10, 0x80])
+def test_revision_rejects_unknown_status_bits(status):
+    assert "REPLY_REVISION:" not in format_scanner_revision_capture(envelope(reply(status=status)))
+
+
+def test_revision_nak_without_data_byte_is_invalid():
+    assert "неверной длины" in format_scanner_revision_capture(envelope(reply(0xD1, b"")))

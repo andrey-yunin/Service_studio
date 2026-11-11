@@ -17,6 +17,9 @@ from domain.thermo import ThermoExchange, parse_thermo_exchange
 from domain.common_services import SERVICES, PassiveServiceFilter, ServiceResult, parse_service_exchange
 from domain.sensor import SensorTransaction, SEARCH, READ_STATE, SET_MASK, GET_MASK
 from domain.motion import MOTION_COMMANDS, motion_request
+from domain.timing import (
+    SENSOR_DOMAIN_WINDOW_MS, SERVICE_WINDOW_MS, THERMO_MEASUREMENT_WINDOW_MS,
+    scanner_window_ms)
 from views.main_window import MainWindow
 from views.log_console import LogHandler
 from views.executor_log import format_service_result
@@ -141,7 +144,7 @@ class AppController:
             result = await self._capture_panel_command(
                 self.conductor_emulator.send_command, node, 0xF007, 0,
                 config.interface, node, 0xF007, 0, 0,
-                window_ms=1000, complete_response=True)
+                window_ms=SERVICE_WINDOW_MS, complete_response=True)
             entries = self._record_active_command_frames(result.frames)
             if workbench.auto_file_logging_enabled():
                 workbench.append_auto_file_entries(entries)
@@ -612,7 +615,8 @@ class AppController:
             result = await self._capture_panel_command(
                 self.conductor_emulator.send_sensor_command, node, command, transaction.param,
                 config.interface, node, command, transaction.resource, transaction.param,
-                window_ms=capture_window_ms if command == SEARCH else 1500,
+                window_ms=(capture_window_ms if command == SEARCH else
+                           (SERVICE_WINDOW_MS if command in SERVICES else SENSOR_DOMAIN_WINDOW_MS)),
                 on_frame=on_frame)
             if command in SERVICES:
                 self._emit_panel_exchange(node, result.frames, transaction.param if command == 0xF005 else None)
@@ -772,11 +776,12 @@ class AppController:
 
         is_fluidics = self.discovery.discovered_nodes.get(node_id, {}).get("type_id") == 0x03
         fluidics_service = is_fluidics and cmd_code in SERVICES
-        options = ({"window_ms": 1000, "complete_response": True}
+        options = ({"window_ms": SERVICE_WINDOW_MS, "complete_response": True}
                    if cmd_code in SERVICES else {})
-        type_id = self.discovery.discovered_nodes.get(node_id, {}).get("type_id")
-        if cmd_code not in SERVICES and type_id in (5, 6):
-            window_ms = ((param or 4) * 1000 + 1000 if cmd_code == 0x0601 else (4000 if cmd_code in (0x0603, 0x0604) else 1000))
+        if cmd_code in (0x0601, 0x0603, 0x0604):
+            # Scanner: GPIO handshake/prep up to 6 s plus the read timeout;
+            # 0603/0604 are a 3 s engine capture plus a processing margin.
+            window_ms = scanner_window_ms(cmd_code, param)
             options = {"window_ms": window_ms, "complete_response": True}
         if cmd_code == 0xF007:
             for view in self.window.participant_views.values():
@@ -827,6 +832,8 @@ class AppController:
                 message = (formatter(revision_result.payload)
                            if revision_result.ok else revision_result.message)
                 self.window.conductor_emulator_view.command_result_received.emit(node_id, message)
+                self.window.statusBar().showMessage(message)
+                return
 
         service_outcome = None
         if cmd_code in SERVICES:
@@ -926,7 +933,9 @@ class AppController:
             result = await self._capture_panel_command(
                 self.conductor_emulator.send_command, node, command, param,
                 config.interface, node, command, channel, param,
-                window_ms=2000, complete_response=True)
+                window_ms=(SERVICE_WINDOW_MS if command in SERVICES
+                           else THERMO_MEASUREMENT_WINDOW_MS),
+                complete_response=True)
             entries = self._record_active_command_frames(result.frames)
             if workbench.auto_file_logging_enabled():
                 workbench.append_auto_file_entries(entries)

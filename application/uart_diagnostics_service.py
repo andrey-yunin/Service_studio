@@ -5,6 +5,7 @@ passes validated ServiceResult objects back. That path owns capture, timeout,
 serialization and ACK/DATA/DONE/NACK validation; this service owns only the
 multi-request diagnostic procedure. One instance is one consumer/session.
 """
+from domain.executor_profiles import EXECUTOR_PROFILES
 from domain.uart_diagnostics import (
     UART_PROFILES, UartBlockResult, UartDiagnosticState, select_uart_blocks,
 )
@@ -52,6 +53,10 @@ class UartDiagnosticsService:
             return False
         if index not in self._profile.indices:
             self._finish("unsupported", "Этот UART index пока не поддерживается контрактом прошивки.")
+            return False
+        executor = EXECUTOR_PROFILES.get(device_type)
+        if executor is not None and not executor.address_base <= node <= executor.address_last:
+            self._finish("error", "Адрес вне семейства этого DeviceType.")
             return False
         self._request(0xF020, 0, "Проверка поддерживаемых UART-блоков…")
         return True

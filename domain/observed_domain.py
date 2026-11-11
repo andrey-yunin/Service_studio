@@ -39,9 +39,13 @@ class ObservedDomainReply:
             return None
         kind, command = decoded.frame_type, decoded.command_code
         if request:
-            self._start(command)  # Includes service commands: their DATA is ignored.
+            # Includes service and foreign commands: their DATA is ignored, so
+            # an unrelated outgoing request must not capture this observer.
+            self._start(command if command in self.commands else None)
             self.event = None
         elif kind == "ACK":
+            if command not in self.commands:
+                return None
             if self.command != command:
                 self._start(command)
             if self.ack:
@@ -94,7 +98,7 @@ class ObservedDomainReply:
                         error = error or str(exc)
                 elif command in (0x0601, 0x0602):
                     value, _, padding = payload.partition(b"\x00")
-                    if any(padding) or not 1 <= len(value) <= 64 or any(b < 32 or b > 126 for b in value):
+                    if any(padding) or not 1 <= len(value) <= 128 or any(b < 32 or b > 126 for b in value):
                         error = error or "Malformed Scanner ASCII payload"
                     payload = value
                 result = ObservedResult(command, not error, error or "DONE", payload)

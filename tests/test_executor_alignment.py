@@ -286,3 +286,17 @@ def test_current_lld_service_done_selector_is_not_silently_accepted():
     info=parse_system_scan_responders(capture)[0x70]
     assert info["type_id"] is None and "uid" not in info
     assert info["status"] != "DONE"
+
+@pytest.mark.parametrize("payload,ok", [(b"A" * 64, True), (b"A" * 65, True),
+    (b"A" * 128, True), (b"A" * 129, False), (b"A\x01", False), (b"", False)])
+def test_scanner_ascii_limit_matches_firmware_shadow_buffer(payload, ok):
+    observer = ObservedDomainReply(0x6F, (0x0601, 0x0602))
+    results = [r for raw in frames(0x6F, 0x0602, payload) if (r := observer.feed(decode_frame(raw))) is not None]
+    assert len(results) == 1 and results[0].ok is ok
+
+
+def test_passive_observer_ignores_untracked_scanner_commands():
+    observer = ObservedDomainReply(0x6F, (0x0601, 0x0602))
+    for raw in frames(0x6F, 0x0603, bytes(12)):
+        assert observer.feed(decode_frame(raw)) is None
+    assert observer.command is None

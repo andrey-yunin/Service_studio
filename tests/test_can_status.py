@@ -14,7 +14,7 @@ from application.conductor_emulator_service import ConductorEmulatorService
 from domain.can_frame import RawCanFrame
 from domain.can_status import METRICS, REQUIRED_METRICS, metric_name, parse_can_status_exchange
 from domain.dds240_decoder import build_can_id, parse_can_id
-from domain.fluidics import parse_fluidics_service
+from domain.common_services import parse_service_exchange
 from domain.heater_cooler import parse_heater_exchange
 from domain.sensor import SensorTransaction
 from domain.thermo import parse_thermo_exchange
@@ -107,7 +107,7 @@ def test_all_typed_parsers_use_same_completeness_and_extension_rules():
         return result
     parsers = (
         lambda f: parse_heater_exchange(f, 0x90, 0xF007, 0),
-        lambda f: parse_fluidics_service(f, 0x90, 0xF007),
+        lambda f: parse_service_exchange(f, 0x90, 0xF007),
         lambda f: parse_thermo_exchange(f, 0x90, 0xF007, 0),
         sensor,
     )

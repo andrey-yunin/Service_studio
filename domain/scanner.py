@@ -129,10 +129,16 @@ def format_scanner_revision_capture(payload):
             lines.append("Неверный SSI checksum/source; версия не подтверждена.")
             return "\n".join(lines)
         if frame[1] == 0xA4:
+            if frame[3] & ~0x03:
+                lines.append(f"Версия не подтверждена: неизвестные биты status 0x{frame[3]:02X}; версия не подтверждена.")
+                return "\n".join(lines)
             found = True
             revision.extend(frame[4:-2])
             continuation = bool(frame[3] & 2)
         elif frame[1] == 0xD1:
+            if length != 5:
+                lines.append(f"CMD_NAK неверной длины {length}; пакет некорректен, версия не подтверждена.")
+                return "\n".join(lines)
             lines.append("Сканер ответил CMD_NAK: " + frame[4:-2].hex(" ").upper())
         elif frame[1] == 0xD0:
             lines.append("Получен CMD_ACK; сам по себе он не содержит версии.")
@@ -164,6 +170,9 @@ def format_scanner_beep_capture(payload):
         if frame[1] == 0xD0 and length == 4 and frame[3] & ~1 == 0:
             ack = True
         elif frame[1] == 0xD1:
+            if length != 5:
+                invalid = True
+                break
             nak = True
             lines.append("CMD_NAK: " + frame[4:-2].hex(" ").upper())
         else:

@@ -37,6 +37,6 @@ def test_invalid_rejected(change):
 
 def test_production_c_encoder_fixture():
     root=Path(__file__).resolve().parents[2]
-    blob=(root/'DDS-240_readme/DDS-240_eko_system/Scanner/test_artifacts/uart_tx_20261027/host_tx_snapshot.bin').read_bytes()
+    blob=(root/'DDS-240_readme/DDS-240_eko_system/Scanner/archive/test_artifacts/uart_tx_20261027/host_tx_snapshot.bin').read_bytes()
     text=format_scanner_uart_tx(tuple(blob[i:i+6] for i in range(0,len(blob),6)),0)
     assert '03 E4 04 00 15 FF' in text and 'MCU tick 1235' in text

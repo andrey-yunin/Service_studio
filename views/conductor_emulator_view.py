@@ -5,6 +5,7 @@ from application.uart_diagnostics_service import UartDiagnosticsService
 from domain.can_status import metric_name
 from domain.executor_profiles import EXECUTOR_PROFILES
 from domain.uart_diagnostics import UART_PROFILES
+from domain.timing import POLL_PERIOD_MS
 from views.executor_log import ExecutorLog, format_service_result
 from views.sensor_configuration import SensorConfiguration
 from application.thermo_poll_schedule import (
@@ -65,7 +66,7 @@ COMMANDS_BY_DEVICE_TYPE = {
         ("Get Wavelength (0x0403)", 0x0403, True, False, ""),
     ],
     0x05: [  # Scanner
-        ("Scan Request (0x0601)", 0x0601, False, True, "Timeout (sec, e.g. 10)"),
+        ("Scan Request (0x0601)", 0x0601, False, True, "Timeout (sec; 0 = 4 s)"),
         ("Get Last Data (0x0602)", 0x0602, False, False, ""),
         ("Версия сканера / сырой RX (0x0603)", 0x0603, False, False, ""),
         ("Один короткий бип / сырой RX (0x0604)", 0x0604, False, False, ""),
@@ -303,7 +304,7 @@ class DeviceControlPanelDialog(QDialog):
             self.param_spin.setRange(0, 65535)
             self.param_spin.setSingleStep(1)
             if self.node_id not in self.parent_view._last_params_global:
-                self.param_spin.setValue(10)
+                self.param_spin.setValue(4)
         config_vlayout.addWidget(self.param_spin)
         if motion:
             self.param_spin.setSingleStep(1)
@@ -471,7 +472,7 @@ class DeviceControlPanelDialog(QDialog):
         layout.addWidget(close_btn, alignment=Qt.AlignRight)
         
         self.poll_timer = QTimer(self)
-        self.poll_timer.setInterval(10000 if type_id == 0x02 else 1000)
+        self.poll_timer.setInterval(POLL_PERIOD_MS)
         self.poll_timer.timeout.connect(self._make_sender(0xF007, False, False))
         if type_id == 0x02:
             self._on_thermo_mode_changed(False)

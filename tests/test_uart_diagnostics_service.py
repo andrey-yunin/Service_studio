@@ -103,3 +103,11 @@ def test_each_uart_uses_selected_motor_for_both_blocks(index):
     deliver(service, 0x20, 0xF021, (index << 16) | 0xD106, TRACE)
     assert service.state.status == 'complete'
     assert f'motor_id {index}' in service.state.blocks[0].text
+
+
+@pytest.mark.parametrize('node,kind',[(0x21, 5), (0x6F, 1), (0x40, 5)])
+def test_node_outside_device_family_never_sends(node, kind):
+    service, sent, _ = make()
+    assert not service.start(node, kind, 0)
+    assert not sent and service.state.status == 'error' and not service.busy
+    assert 'вне семейства' in service.state.message

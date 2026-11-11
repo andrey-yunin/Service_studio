@@ -13,7 +13,7 @@ from application.conductor_emulator_service import (
 )
 from domain.can_frame import RawCanFrame
 from domain.dds240_decoder import build_can_id, decode_frame
-from domain.fluidics import parse_fluidics_service
+from domain.common_services import parse_service_exchange
 from infrastructure.socketcan_broadcast import BroadcastExchangeResult
 from main import AppController
 from views.participant_views import FluidicsView
@@ -44,9 +44,9 @@ def test_fragment_sequence_and_missing_data(command):
     blob = bytes([3, 1, 0, 16]) + uid + bytes(2) if command == 0xF001 else uid
     seq = (0, 1, 0x82) if command == 0xF001 else (0, 0x81)
     frames = exchange(command, [blob[i:i+6] for i in range(0, len(blob), 6)], seq)
-    assert parse_fluidics_service(frames, 0x3F, command).uid == uid
-    assert not parse_fluidics_service(frames[:-2] + frames[-1:], 0x3F, command).ok
-    assert not parse_fluidics_service((frames[0], frames[2], frames[1], *frames[3:]), 0x3F, command).ok
+    assert parse_service_exchange(frames, 0x3F, command).uid == uid
+    assert not parse_service_exchange(frames[:-2] + frames[-1:], 0x3F, command).ok
+    assert not parse_service_exchange((frames[0], frames[2], frames[1], *frames[3:]), 0x3F, command).ok
     if command == 0xF001:
         assert parse_system_scan_responders(frames)[0x3F]["uid"] == uid.hex().upper()
         incomplete = parse_system_scan_responders(frames[:-2] + frames[-1:])[0x3F]
@@ -57,16 +57,16 @@ def test_fragment_sequence_and_missing_data(command):
 def test_f007_independent_records_and_concurrent_run_done():
     frames = exchange(0xF007, [struct.pack("<HI", n, n * 10) for n in range(1, 19)], [0x80] * 18)
     run_done = exchange(0x0201, selector=2)[-1]
-    result = parse_fluidics_service(frames[:3] + (run_done,) + frames[3:], 0x3F, 0xF007)
+    result = parse_service_exchange(frames[:3] + (run_done,) + frames[3:], 0x3F, 0xF007)
     assert result.ok and len(result.metrics) == 18
-    assert not parse_fluidics_service(frames[:-2] + frames[-1:], 0x3F, 0xF007).ok
-    assert not parse_fluidics_service(frames[:2] + frames[1:], 0x3F, 0xF007).ok
+    assert not parse_service_exchange(frames[:-2] + frames[-1:], 0x3F, 0xF007).ok
+    assert not parse_service_exchange(frames[:2] + frames[1:], 0x3F, 0xF007).ok
 
 
 def test_f005_ack_old_done_new_and_poll_range():
     frames = exchange(0xF005, node=0x30, selector=0x3F, reply_node=0x3F)
-    assert parse_fluidics_service(frames, 0x30, 0xF005, 0x3F).ok
-    assert not parse_fluidics_service(exchange(0xF005, node=0x30, selector=0x3F), 0x30, 0xF005, 0x3F).ok
+    assert parse_service_exchange(frames, 0x30, 0xF005, 0x3F).ok
+    assert not parse_service_exchange(exchange(0xF005, node=0x30, selector=0x3F), 0x30, 0xF005, 0x3F).ok
     assert set(range(0x30, 0x40)) <= set(SEQUENTIAL_POLL_ADDRESSES)
 
 

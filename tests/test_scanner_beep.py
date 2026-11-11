@@ -54,3 +54,8 @@ def test_beep_action_reaches_board_and_formats_device_log(monitoring):
     asyncio.run(run())
     assert "Получен SSI CMD_ACK" in dialog.console.toPlainText()
     dialog.close(); view.close()
+
+def test_beep_nak_without_data_byte_is_invalid():
+    text = format_scanner_beep_capture(envelope(reply(0xD1, b"")))
+    assert "Получен SSI CMD_ACK" not in text
+    assert "некорректный" in text.lower()

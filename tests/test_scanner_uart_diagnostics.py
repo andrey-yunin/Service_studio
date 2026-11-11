@@ -40,7 +40,7 @@ def test_malformed_snapshot_rejected(mutate):
 
 def test_real_candidate_encoder_output_matches_studio():
     root=Path(__file__).resolve().parents[2]
-    blob=(root/'DDS-240_readme/DDS-240_eko_system/Scanner/test_artifacts/uart_diag_20261027/host_snapshot.bin').read_bytes()
+    blob=(root/'DDS-240_readme/DDS-240_eko_system/Scanner/archive/test_artifacts/uart_diag_20261027/host_snapshot.bin').read_bytes()
     result=parse_scanner_uart_rx(tuple(blob[i:i+6] for i in range(0,len(blob),6)))
     assert result.raw == bytes(range(128)) and result.sequence == 4
     assert result.error_mask == 12 and result.error_count == 2 and result.tick_ms == 1234
