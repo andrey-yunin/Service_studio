@@ -176,8 +176,15 @@ Heater/Cooler share the same service parsing, UID display, F005 relocation,
 reset effects and F007 tables. Unknown channel values stay unknown. Scanner
 and LLD domain replies are assembled separately from service DATA; incomplete
 responses never become zero-filled measurements. Firmware/HAL is not changed.
-The current LLD source uses a nonzero service DONE selector; this remains a
-visible contract error until firmware alignment. Hardware validation is pending.
+The LLD service DONE selector was aligned in firmware on 2026-11-13 (selector
+6); Studio already accepts it. Hardware validation is pending.
+
+LLD domain status (2026-11-16): `0x0701` always answers with 17 bytes in three
+DATA fragments. `state=0` in IDLE now means a successful hardware probe: real
+F1/F2 are reported and no measurement exists. `state=3` is a latched ERROR that
+only DISARM clears. `0xE701` is a hardware failure, `0xE702` busy, `0xE703`
+DISARM while not armed; `0xE700` is reserved and never emitted. NACK is
+terminal: no DATA/DONE follows it.
 
 Heater/Cooler controls:
 
