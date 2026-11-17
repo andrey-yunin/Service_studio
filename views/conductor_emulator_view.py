@@ -407,6 +407,9 @@ class DeviceControlPanelDialog(QDialog):
                         lambda ch, button=btn: button.setEnabled(ch in (1, 2)))
                 if heater and cmd_code == 0x0804:
                     btn.setToolTip("Current firmware returns NACK UNKNOWN_CMD; protocol test only.")
+                if type_id == 1 and cmd_code == 0x0102:
+                    btn.setToolTip("Current firmware returns NACK INVALID_PARAM; protocol test only.")
+                    btn.setEnabled(False)
                 btn.clicked.connect(self._make_sender(cmd_code, needs_ch, needs_param))
                 cmds_vlayout.addWidget(btn)
                 
@@ -870,12 +873,16 @@ class DeviceControlPanelDialog(QDialog):
         if self.parent_view.mock_mode_enabled():
             self._append_log("Mock discovery only: commands are not sent.")
             return
+        if command == HOME:
+            self._append_log(
+                "NOT SENT: HOME (0x0102) is not supported by current firmware "
+                "(NACK INVALID_PARAM); protocol test only."
+            )
+            return
         speed = None
         if command == ROTATE:
             param = self.motion_steps.value() * self.motion_direction.currentData()
             speed = self.motion_rotate_speed.value()
-        elif command == HOME:
-            param = self.motion_home_speed.value()
         elif command == CONTINUOUS:
             param = self.motion_continuous_speed.value()
         else:

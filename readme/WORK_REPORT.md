@@ -802,7 +802,7 @@ Status=DONE
 
 *   **Сервисные команды и безопасность (Magic Keys):**
     *   Реализованы кнопки для вызова системных команд инвентаризации: `REBOOT (0xF002)`, `FLASH_COMMIT (0xF003)`, `GET_UID (0xF004)`, `SET_NODE_ID (0xF005)`, `FACTORY_RESET (0xF006)`, `GET_STATUS (0xF007)`.
-    *   Встроена валидация: адреса в `SET_NODE_ID` строго проверяются на принадлежность к диапазону исполнителей (от `0x11` до `0x7F`). `0x10` (Дирижер) и адреса `> 0x7F` не пропускаются интерфейсом.
+    *   Встроена валидация: адреса в `SET_NODE_ID` проверяются по семействам из `EXECUTOR_PROFILES` (Motion `0x20–0x2F`, Fluidics `0x30–0x3F`, Thermo `0x40–0x4F` и т.д.). `0x10` (Дирижер) не пропускается интерфейсом. Текущая прошивка Motion отклоняет `HOME 0x0102` и `START_CONTINUOUS` со `speed=0` ответом NACK `INVALID_PARAM`; HOME в пульте оставлен только для protocol test.
     *   Для "опасных" команд (`REBOOT`, `FLASH_COMMIT`, `FACTORY_RESET`) реализован механизм защиты: Студия показывает всплывающий диалог (`QInputDialog`), требующий ввода магического ключа (по умолчанию `21930`, т.е. `0x55AA`). Команда блокируется до ввода правильного ключа, что предотвращает случайные сбои на стенде и эмулирует реальную safety-логику `task_dispatcher.c`.
 
 *   **Мониторинг здоровья шины (Health Statistics) и Авто-опрос:**
@@ -1818,3 +1818,34 @@ Heater/Fluidics/Thermo — это описанные доменные контр
 
 Примечание: незакоммиченная правка окна сканера, ранее лежавшая в `main.py`
 (`+7000` / `10 000`), заменена контрактными значениями из `domain/timing.py`.
+
+## 2026-11-12: адаптация Studio к унификации Motion
+
+- HOME `0x0102` текущей прошивкой отклоняется `NACK INVALID_PARAM`: кнопка
+  «К программному нулю» в пульте отключена с пояснением, `_send_motion`
+  не отправляет HOME; кодирование оставлено только для protocol test.
+- START_CONTINUOUS `0x0103` со speed=0 прошивка отклоняет `NACK INVALID_PARAM`;
+  пульт не позволяет ввести 0 (диапазон 100..20000 кратно 100).
+- `SET_NODE_ID` проверяется по семействам `EXECUTOR_PROFILES`
+  (Motion `0x20`–`0x2F`), а не по прежнему тексту `0x11`..`0x7F`;
+  `0x10` отклоняется.
+- F005 invalid → `NACK 0x0006`; F006 при ошибке Flash → `NACK FLASH_WRITE`
+  без сброса — Studio показывает отказ, reset-feedback не запускается.
+- D103/D106 и F001 (type `0x01`) без изменений.
+- Проверка: `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
+  tests/test_motion.py` — 48 passed.
+
+## 2026-11-17: Photometer — имена NACK `0xE5xx` и чистка легаси-подписей
+
+- `domain/dds240_decoder.py`: добавлены имена 12 доменных NACK фотометра
+  `0xE500..0xE50B` (CALIBRATION_REQUIRED, ADC_OVER_RANGE, ADC_UNDER_RANGE,
+  GAIN_LIMIT, BAD_REFERENCE, LAMP_NOT_STABLE, ADC_ERROR, MCP_ERROR, SPI_ERROR,
+  CALIBRATION_FAILED, UNSUPPORTED_WAVELENGTH, NOT_READY). Коды `0xE503`–`0xE505`
+  помечены как reserved: прошивка их объявляет, но не отправляет.
+- `application/host_emulator_service.py`: удалены легаси-подписи
+  `0x6000/0x6100/0x6200/0x6300` («PHOTOMETER_*») — они относились к старому
+  последовательному протоколу и на CAN-путь не влияли.
+- Совместимость с унифицированной платой проверена по коду: COMMAND всегда
+  уходит с `src=0x10`, F005 кладёт новый адрес в байт 2 payload, F007 — те же
+  18 метрик `0x0001..0x0012`, профиль `ExecutorProfile("Photometer", 8, 0x50)`.
+- Проверка: `.venv/bin/python -m pytest -q` — 616 passed.

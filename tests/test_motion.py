@@ -111,21 +111,24 @@ def test_menu_selects_all_outputs_and_validates_speed_without_rounding(app):
     dialog.param_spin.setValue(12345)
     dialog._make_sender(STOP, True, False)()
     assert sent[-1] == (0x20, STOP, 7, 0, None)
-    assert any('программному нулю' in b.text() for b in dialog.findChildren(QPushButton))
+    home_buttons = [b for b in dialog.findChildren(QPushButton) if 'программному нулю' in b.text()]
+    assert home_buttons and not home_buttons[0].isEnabled()
     dialog.close()
     parent.close()
 
 
-def test_menu_home_and_continuous_use_explicit_step_rates(app):
+def test_menu_continuous_uses_explicit_step_rate_and_home_is_rejected(app):
     parent = ConductorEmulatorView()
     dialog = DeviceControlPanelDialog(0x20, {'type_id': 1}, parent)
     sent = []
     parent.motion_command_requested.connect(lambda *args: sent.append(args))
     dialog.motion_home_speed.setValue(500)
     dialog._make_sender(HOME, True, True)()
+    assert sent == []
+    assert 'NOT SENT' in dialog.console.toPlainText()
     dialog.motion_continuous_speed.setValue(1000)
     dialog._make_sender(CONTINUOUS, True, True)()
-    assert sent == [(0x20, HOME, 0, 500, None), (0x20, CONTINUOUS, 0, 1000, None)]
+    assert sent == [(0x20, CONTINUOUS, 0, 1000, None)]
     dialog.close()
     parent.close()
 

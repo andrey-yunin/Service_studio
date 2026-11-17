@@ -300,3 +300,28 @@ def test_passive_observer_ignores_untracked_scanner_commands():
     for raw in frames(0x6F, 0x0603, bytes(12)):
         assert observer.feed(decode_frame(raw)) is None
     assert observer.command is None
+
+PHOTOMETER_DOMAIN_ERRORS = {
+    0xE500: "CAN_ERR_PHOT_CALIBRATION_REQUIRED",
+    0xE501: "CAN_ERR_PHOT_ADC_OVER_RANGE",
+    0xE502: "CAN_ERR_PHOT_ADC_UNDER_RANGE",
+    0xE503: "CAN_ERR_PHOT_GAIN_LIMIT",
+    0xE504: "CAN_ERR_PHOT_BAD_REFERENCE",
+    0xE505: "CAN_ERR_PHOT_LAMP_NOT_STABLE",
+    0xE506: "CAN_ERR_PHOT_ADC_ERROR",
+    0xE507: "CAN_ERR_PHOT_MCP_ERROR",
+    0xE508: "CAN_ERR_PHOT_SPI_ERROR",
+    0xE509: "CAN_ERR_PHOT_CALIBRATION_FAILED",
+    0xE50A: "CAN_ERR_PHOT_UNSUPPORTED_WAVELENGTH",
+    0xE50B: "CAN_ERR_PHOT_NOT_READY",
+}
+
+
+@pytest.mark.parametrize("error_code,name", PHOTOMETER_DOMAIN_ERRORS.items())
+def test_photometer_domain_nack_is_named(error_code, name):
+    raw = RawCanFrame(build_can_id(1, 2, 0x10, 0x50),
+                      struct.pack("<HH", 0x0401, error_code) + bytes(4))
+    decoded = decode_frame(raw)
+    assert decoded.frame_type == "NACK"
+    assert decoded.command_code == 0x0401
+    assert name in decoded.description

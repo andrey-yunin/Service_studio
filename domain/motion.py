@@ -10,7 +10,8 @@ def motion_request(node, command, motor_id, param=0, rotate_speed=None):
     """Validate without rounding or truncation; build exactly eight CAN bytes.
 
     ROTATE: signed steps32 at3..6, speed/4 at7 (4..1020 STEP/s).
-    HOME: software coordinate zero, unsigned speed16 at3..4.
+    HOME: protocol-test encoding only (unsigned speed16 at3..4); the current
+    firmware returns NACK INVALID_PARAM and does not perform software zeroing.
     CONTINUOUS: unsigned speed/100 at3; uses the axis's existing direction.
     STOP: no parameters. Common service requests belong to their own layer.
     """

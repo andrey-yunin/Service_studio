@@ -312,6 +312,12 @@ class PrivilegedCommandRunner:
 
 Цель: выровнять `core/protocol.py` с `dds240_global_config.h`.
 
+> Исторический раздел (17.11.2026): константы протокола реализованы и живут
+> в `domain/dds240_decoder.py`, `domain/common_services.py` и
+> `application/conductor_emulator_service.py`; отдельного `core/protocol.py`
+> больше нет. Чек-лист ниже отражает состояние на момент написания и
+> задним числом не переписывается.
+
 Tasks:
 
 - [ ] Добавить canonical constants:
@@ -325,7 +331,9 @@ Tasks:
 - [ ] Добавить Thermo service commands `F101..F105`.
 - [ ] Исправить common NACK registry:
   `DEVICE_BUSY=0x0003`, `INVALID_PARAM=0x0006`.
-- [ ] Добавить domain NACK ranges `E200/E300/E400/E500`.
+- [x] Добавить domain NACK ranges: `E400`, `E500`, `E600`, `E700`, `E800`, `E900`
+  разобраны в `domain/dds240_decoder.py` (`E500` — 12 кодов Photometer, 17.11.2026).
+  `E200`/`E300` не добавлялись: в прошивках Motion и Fluidics таких кодов нет.
 - [ ] Сделать helpers для padding payload до 8 bytes.
 - [ ] Добавить parser result dataclasses для CAN ID и payload.
 
