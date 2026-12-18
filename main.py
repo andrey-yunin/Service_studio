@@ -16,6 +16,13 @@ from domain.heater_cooler import HEATER_COMMANDS, parse_heater_exchange
 from domain.thermo import ThermoExchange, parse_thermo_exchange
 from domain.common_services import SERVICES, PassiveServiceFilter, ServiceResult, parse_service_exchange
 from domain.sensor import SensorTransaction, SEARCH, READ_STATE, SET_MASK, GET_MASK
+from domain.photometer import (
+    CMD_PHOTOMETER_SCAN,
+    CMD_PHOTOMETER_SCAN_CHANNELS,
+    CMD_SRV_PHOTOMETER_SET_GAIN,
+    PhotometerGainTransaction,
+    PhotometerScanTransaction,
+)
 from domain.motion import MOTION_COMMANDS, motion_request
 from domain.timing import (
     SENSOR_DOMAIN_WINDOW_MS, SERVICE_WINDOW_MS, THERMO_MEASUREMENT_WINDOW_MS,
@@ -46,6 +53,7 @@ class AppController:
         self._heater_pending = set()
         self._thermo_pending = set()
         self._sensor_pending = set()
+        self._photometer_pending = False
         self._sensor_unresolved = {}
         self._sensor_readback_expected = {}
         self._passive_service_filter = PassiveServiceFilter()
@@ -64,6 +72,12 @@ class AppController:
         self.window.conductor_emulator_view.emulator_command_requested.connect(self.handle_emulator_command)
         self.window.conductor_emulator_view.motion_command_requested.connect(self.handle_emulator_command)
         self.window.conductor_emulator_view.health_poll_toggled.connect(self._set_health_polling)
+        self.window.photometer_view.scan_requested.connect(
+            lambda node: self.handle_emulator_command(node, CMD_PHOTOMETER_SCAN_CHANNELS, 0, 0))
+        # The node control panel owns the gain mixer (service plane, 0xF401).
+        self.window.conductor_emulator_view.photometer_mixer_requested.connect(
+            lambda node, gains: asyncio.create_task(
+                self._apply_photometer_mixer(node, gains)))
         self._health_timer = QTimer(window)
         self._health_timer.setInterval(100)
         self._health_timer.timeout.connect(self._health_tick)
@@ -100,7 +114,8 @@ class AppController:
             return "Mock mode: запросы не отправляются"
         if any(task is not None and not task.done() for task in (self._scan_task, self._seq_poll_task)):
             return "Отложен: выполняется discovery"
-        if self._thermo_pending or self._sensor_pending or self._heater_pending or self._generic_pending:
+        if (self._thermo_pending or self._sensor_pending or self._heater_pending
+                or self._photometer_pending or self._generic_pending):
             return "Отложен: выполняется команда"
         if self.conductor_emulator._exchange_lock.locked():
             return "Отложен: транспорт занят"
@@ -520,6 +535,18 @@ class AppController:
             except ValueError as exc:
                 self.window.conductor_emulator_view.command_result_received.emit(node_id, f"NOT SENT: {exc}")
                 return
+        if (self.discovery.discovered_nodes.get(node_id, {}).get("type_id") == 0x04
+                and cmd_code in (CMD_PHOTOMETER_SCAN_CHANNELS, CMD_SRV_PHOTOMETER_SET_GAIN)):
+            reason = self._photometer_not_sent_reason()
+            if reason:
+                self.window.conductor_emulator_view.command_result_received.emit(
+                    node_id, f"0x{cmd_code:04X}: NOT SENT — {reason}")
+                self.window.statusBar().showMessage(reason)
+                return
+            self._photometer_pending = True
+            asyncio.create_task(
+                self._run_photometer_command(node_id, cmd_code, channel, param))
+            return
         if self.discovery.discovered_nodes.get(node_id, {}).get("type_id") == 0x08:
             self._start_sensor_command(node_id, cmd_code, channel, param)
             return
@@ -546,6 +573,178 @@ class AppController:
             self._heater_pending.add(node_id)
         self._generic_pending += 1
         asyncio.create_task(self._run_command_guarded(node_id, cmd_code, channel, param, is_heater, motion_speed))
+
+    def _photometer_not_sent_reason(self):
+        if self.window.conductor_emulator_view.mock_mode_enabled():
+            return "Mock discovery only: command not sent"
+        if self._photometer_pending:
+            return "Exchange in progress; command not sent"
+        if any(task is not None and not task.done()
+               for task in (self._scan_task, self._seq_poll_task)):
+            return "Discovery in progress; command not sent"
+        return ""
+
+    async def _run_photometer_command(self, node, command, channel=0, param=0):
+        self._photometer_pending = True
+        view = self.window.photometer_view
+        outcome = None
+        message = ""
+        try:
+            workbench = self.window.can_workbench_view
+            if not workbench.apply_current_config():
+                raise ValueError("Invalid CAN configuration")
+            config = workbench.service.config
+            readiness_error = self._scan_readiness_error(
+                workbench.service.get_adapter_snapshot(), config)
+            if readiness_error:
+                raise ValueError(readiness_error)
+
+            if command == CMD_SRV_PHOTOMETER_SET_GAIN:
+                outcome = PhotometerGainTransaction(node, channel, param)
+            elif command == CMD_PHOTOMETER_SCAN:
+                outcome = PhotometerScanTransaction(node, command, channel)
+            else:
+                outcome = PhotometerScanTransaction(node, command)
+
+            logging.info(
+                "Photometer command: TX 0x%04X to 0x%02X ch=%d data=%d on %s",
+                command, node, channel, param, config.interface)
+            result = await self._capture_panel_command(
+                self.conductor_emulator.send_photometer_command, node, command, param,
+                config.interface, node, command, channel, param, window_ms=1000)
+            entries = self._record_active_command_frames(result.frames)
+            if workbench.auto_file_logging_enabled():
+                workbench.append_auto_file_entries(entries)
+            self._emit_panel_exchange(node, result.frames)
+
+            # Validate the complete capture; transport success alone is not DONE.
+            outcome = (PhotometerGainTransaction(node, channel, param)
+                       if command == CMD_SRV_PHOTOMETER_SET_GAIN
+                       else PhotometerScanTransaction(
+                           node, command,
+                           channel if command == CMD_PHOTOMETER_SCAN else None))
+            for raw in result.frames:
+                outcome.feed(raw)
+            if not result.ok:
+                outcome.fail(f"Exchange failed: {result.error}")
+            message = outcome.error or (
+                outcome.message if outcome.terminal else
+                "Capture window ended without DONE/NACK; executor completion unknown")
+            if not result.ok:
+                message = f"Exchange failed: {result.error}; {message}"
+        except Exception as exc:
+            logging.exception("Photometer exchange failed")
+            message = str(exc)
+            if outcome is not None:
+                outcome.fail(message)
+        finally:
+            self._photometer_pending = False
+            if command != CMD_SRV_PHOTOMETER_SET_GAIN and node == view.current_node_id:
+                view.apply_scan(outcome)
+            elif command == CMD_SRV_PHOTOMETER_SET_GAIN and node == view.current_node_id:
+                view.exchange_label.setText(
+                    f"0x{command:04X} ch{channel}: {message}")
+                color = "#777777" if getattr(outcome, "ok", False) else "#B42318"
+                view.exchange_label.setStyleSheet(f"color: {color};")
+            self.window.conductor_emulator_view.command_result_received.emit(node, message)
+            self.window.statusBar().showMessage(f"Photometer 0x{node:02X}: {message}")
+
+    async def _set_all_photometer_gains(self, node, gain):
+        """Apply one wiper code to every photometer channel (1..7)."""
+        await self._apply_photometer_gains(
+            node, {channel: gain for channel in range(1, 8)})
+
+    async def _apply_photometer_mixer(self, node, gains):
+        """Apply per-channel wiper codes coming from the node control panel."""
+        await self._apply_photometer_gains(node, gains)
+
+    async def _apply_photometer_gains(self, node, gains):
+        """Sequentially write the requested 0xF401 wiper codes, one per channel."""
+        view = self.window.photometer_view
+        panel = self.window.conductor_emulator_view
+        if panel.mock_mode_enabled():
+            message = "Mock discovery only: commands are not sent."
+            panel.command_result_received.emit(node, message)
+            self.window.statusBar().showMessage(message)
+            return
+        if self._photometer_pending:
+            message = "Exchange in progress; command not sent"
+            panel.command_result_received.emit(node, message)
+            self.window.statusBar().showMessage(message)
+            return
+
+        successes = []
+        failures = []
+        message = ""
+        failed = False
+        try:
+            requested = {}
+            for channel, code in dict(gains or {}).items():
+                channel = int(channel)
+                code = int(code)
+                if not 1 <= channel <= 7:
+                    raise ValueError(
+                        f"Photometer channel must be 1..7, got {channel}")
+                if not 0 <= code <= 0xFF:
+                    raise ValueError("Photometer wiper code must be 0..255")
+                requested[channel] = code
+            if not requested:
+                raise ValueError("Photometer mixer has no channels to write")
+            workbench = self.window.can_workbench_view
+            if not workbench.apply_current_config():
+                raise ValueError("Invalid CAN configuration")
+            config = workbench.service.config
+            readiness_error = self._scan_readiness_error(
+                workbench.service.get_adapter_snapshot(), config)
+            if readiness_error:
+                raise ValueError(readiness_error)
+
+            self._photometer_pending = True
+            for channel, code in sorted(requested.items()):
+                result = await self._capture_panel_command(
+                    self.conductor_emulator.send_photometer_command, node,
+                    CMD_SRV_PHOTOMETER_SET_GAIN, code,
+                    config.interface, node, CMD_SRV_PHOTOMETER_SET_GAIN, channel, code,
+                    window_ms=1000)
+                entries = self._record_active_command_frames(result.frames)
+                if workbench.auto_file_logging_enabled():
+                    workbench.append_auto_file_entries(entries)
+                self._emit_panel_exchange(node, result.frames)
+                outcome = PhotometerGainTransaction(node, channel, code)
+                for raw in result.frames:
+                    outcome.feed(raw)
+                if not result.ok:
+                    outcome.fail(f"Exchange failed: {result.error}")
+                if outcome.ok:
+                    successes.append(channel)
+                else:
+                    failures.append(
+                        f"ch{channel}: {outcome.error or outcome.message}")
+            failed = bool(failures)
+            if failed:
+                message = (f"wiper: {len(successes)} OK, "
+                           f"{len(failures)} failed — " + "; ".join(failures))
+            elif len(set(requested.values())) == 1:
+                uniform = next(iter(requested.values()))
+                message = (f"wiper 0x{uniform:02X} set on channels "
+                           + ", ".join(str(channel) for channel in sorted(requested)))
+            else:
+                message = ("wiper set: " + ", ".join(
+                    f"ch{channel}=0x{code:02X}"
+                    for channel, code in sorted(requested.items())))
+        except Exception as exc:
+            logging.exception("Photometer gain sequence failed")
+            failed = True
+            message = str(exc)
+        finally:
+            self._photometer_pending = False
+            if node == view.current_node_id:
+                view.exchange_label.setText(
+                    f"0x{CMD_SRV_PHOTOMETER_SET_GAIN:04X}: {message}")
+                view.exchange_label.setStyleSheet(
+                    f"color: {'#B42318' if failed else '#777777'};")
+            panel.command_result_received.emit(node, message)
+            self.window.statusBar().showMessage(f"Photometer 0x{node:02X}: {message}")
 
     def _start_sensor_command(self, node, command, resource, param):
         view = self.window.sensor_view
@@ -970,7 +1169,7 @@ class AppController:
         self._handle_sensor_late_response(raw)
         service_copy = self._passive_service_filter.consumes(decoded)
         participant_node = fields.dst if fields.src == CAN_ADDR_CONDUCTOR else fields.src
-        if self.discovery.discovered_nodes.get(participant_node, {}).get("type_id") in (0x02, 0x07, 0x08):
+        if self.discovery.discovered_nodes.get(participant_node, {}).get("type_id") in (0x02, 0x04, 0x07, 0x08):
             # Passive traffic remains in CAN Workbench. Typed command panels
             # are populated by the active exchange, including when Listen is on.
             return

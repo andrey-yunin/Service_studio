@@ -14,12 +14,14 @@ from application.thermo_poll_schedule import (
 from PySide6.QtCore import Qt, Signal, QTimer
 from PySide6.QtWidgets import (
     QCheckBox,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QPlainTextEdit,
     QPushButton,
+    QSlider,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
@@ -34,6 +36,10 @@ from PySide6.QtWidgets import (
 )
 
 from domain.dds240_decoder import CAN_ADDR_CONDUCTOR
+from domain.photometer import (
+    CMD_SRV_PHOTOMETER_SET_GAIN,
+    PHOTOMETER_WAVELENGTHS_NM,
+)
 from domain.thermo import serial_to_rom, validate_rom
 from domain.sensor import GET_MASK, SET_MASK, SEARCH, READ_STATE, valid_installed_mask
 from domain.motion import MOTION_COMMANDS, ROTATE, HOME, CONTINUOUS, STOP, motion_request
@@ -64,6 +70,10 @@ COMMANDS_BY_DEVICE_TYPE = {
         ("Scan (0x0401)", 0x0401, True, False, ""),
         ("Calibrate (0x0402)", 0x0402, True, False, ""),
         ("Get Wavelength (0x0403)", 0x0403, True, False, ""),
+        ("Scan channels (0x0404)", 0x0404, False, False,
+         "Batch read of channels 1..7 at the current optical position"),
+        ("Set gain (0xF401)", 0xF401, True, True,
+         "Service plane: channel 1..7; wiper code 0..255; RAM only"),
     ],
     0x05: [  # Scanner
         ("Scan Request (0x0601)", 0x0601, False, True, "Timeout (sec; 0 = 4 s)"),
@@ -385,6 +395,9 @@ class DeviceControlPanelDialog(QDialog):
             right_layout.addWidget(self.sensor_configuration)
         right_layout.addWidget(config_group)
 
+        if self.info.get("type_id") == 0x04:
+            right_layout.addWidget(self._build_photometer_mixer_group())
+
         if self.info.get("type_id") == 0x02:
             right_layout.addWidget(self._build_thermo_map_group())
             right_layout.addWidget(self._build_thermo_poll_group())
@@ -517,6 +530,103 @@ class DeviceControlPanelDialog(QDialog):
         import time
         t = time.strftime("%H:%M:%S")
         self.console.append(f"[{t}] {text}")
+
+    # ------------------------------------------------------------------
+    # Photometer mixer (service plane, 0xF401)
+    #
+    # The wiper of each MCP41100 is a device setpoint, not a Conductor
+    # recipe step. On the bench the Conductor is emulated by this panel, so
+    # the sliders talk to the executor directly through 0xF401: one channel
+    # per write, RAM only. A reset returns every channel to 0x80, and each
+    # write invalidates that channel calibration in the executor.
+    # ------------------------------------------------------------------
+    PHOTOMETER_MIXER_DEFAULT = 0x80
+
+    def _build_photometer_mixer_group(self) -> QGroupBox:
+        """Build the 7-channel MCP41100 wiper mixer for the Photometer node."""
+        group = QGroupBox("Photometer mixer — MCP41100 wiper (0xF401)")
+        layout = QGridLayout(group)
+        layout.addWidget(QLabel("CH"), 0, 0)
+        layout.addWidget(QLabel("nm"), 0, 1)
+        layout.addWidget(QLabel("Wiper 0..255"), 0, 2, 1, 2)
+        layout.addWidget(QLabel("Value"), 0, 4)
+
+        self._photometer_gain_widgets = {}
+        for row, channel in enumerate(range(1, len(PHOTOMETER_WAVELENGTHS_NM)), start=1):
+            slider = QSlider(Qt.Horizontal)
+            slider.setRange(0, 255)
+            slider.setValue(self.PHOTOMETER_MIXER_DEFAULT)
+            spin = QSpinBox()
+            spin.setRange(0, 255)
+            spin.setValue(self.PHOTOMETER_MIXER_DEFAULT)
+            # Two-way binding without feedback loops: each widget blocks the
+            # other one while it copies the value.
+            slider.valueChanged.connect(spin.setValue)
+            spin.valueChanged.connect(slider.setValue)
+            # Send only when the user finishes the gesture: dragging a slider
+            # would otherwise flood CAN with intermediate wiper writes.
+            slider.sliderReleased.connect(
+                lambda ch=channel: self._send_photometer_gain(ch))
+            spin.editingFinished.connect(
+                lambda ch=channel: self._send_photometer_gain(ch))
+            layout.addWidget(QLabel(str(channel)), row, 0)
+            layout.addWidget(QLabel(str(PHOTOMETER_WAVELENGTHS_NM[channel])), row, 1)
+            layout.addWidget(slider, row, 2, 1, 2)
+            layout.addWidget(spin, row, 4)
+            self._photometer_gain_widgets[channel] = (slider, spin)
+
+        channel_count = len(PHOTOMETER_WAVELENGTHS_NM)
+        button_row = channel_count
+        self.photometer_apply_all_button = QPushButton("Apply all")
+        self.photometer_apply_all_button.setToolTip(
+            "Send every channel's current wiper value (0xF401), one write per channel.")
+        self.photometer_apply_all_button.clicked.connect(
+            self._send_photometer_gain_all)
+        self.photometer_reset_button = QPushButton("Reset 0x80")
+        self.photometer_reset_button.setToolTip(
+            "Set every channel back to the power-on wiper 0x80.")
+        self.photometer_reset_button.clicked.connect(self._reset_photometer_gain)
+        button_layout = QHBoxLayout()
+        button_layout.addWidget(self.photometer_apply_all_button)
+        button_layout.addWidget(self.photometer_reset_button)
+        layout.addLayout(button_layout, button_row, 0, 1, 5)
+
+        hint = QLabel(
+            "Service plane, not a recipe: the Conductor never sends 0xF401. "
+            "340 nm has no photodiode and is skipped. RAM only — reset returns 0x80. "
+            "Writing a wiper invalidates that channel calibration.")
+        hint.setWordWrap(True)
+        layout.addWidget(hint, button_row + 1, 0, 1, 5)
+        return group
+
+    def _send_photometer_gain(self, channel: int) -> None:
+        """Send one wiper write for `channel` through the normal command path."""
+        _slider, spin = self._photometer_gain_widgets[channel]
+        value = spin.value()
+        self._append_log(
+            f"REQUEST cmd=0x{CMD_SRV_PHOTOMETER_SET_GAIN:04X} ch={channel} "
+            f"wiper={value} (0x{value:02X})")
+        self.parent_view.record_command(self.node_id, CMD_SRV_PHOTOMETER_SET_GAIN)
+        self.parent_view.emulator_command_requested.emit(
+            self.node_id, CMD_SRV_PHOTOMETER_SET_GAIN, channel, value)
+
+    def _send_photometer_gain_all(self) -> None:
+        """Send one wiper write per channel, sequentially, with the current values."""
+        gains = {
+            channel: spin.value()
+            for channel, (_slider, spin) in self._photometer_gain_widgets.items()
+        }
+        self.parent_view.record_command(self.node_id, CMD_SRV_PHOTOMETER_SET_GAIN)
+        self.parent_view.photometer_mixer_requested.emit(self.node_id, gains)
+
+    def _reset_photometer_gain(self) -> None:
+        """Restore the power-on wiper 0x80 on every channel and apply it."""
+        for slider, spin in self._photometer_gain_widgets.values():
+            for widget in (slider, spin):
+                widget.blockSignals(True)
+                widget.setValue(self.PHOTOMETER_MIXER_DEFAULT)
+                widget.blockSignals(False)
+        self._send_photometer_gain_all()
 
     def _build_thermo_poll_group(self):
         group = QGroupBox("Thermo polling — STM32H723 Conductor cadence")
@@ -906,6 +1016,7 @@ class ConductorEmulatorView(QWidget):
     system_scan_requested = Signal()
     sequential_poll_requested = Signal()
     emulator_command_requested = Signal(int, int, int, int)  # target_addr, cmd_code, channel, param
+    photometer_mixer_requested = Signal(int, object)  # target_addr, {channel: wiper_code}
     motion_command_requested = Signal(int, int, int, int, object)  # extra ROTATE speed, or None
     device_log_received = Signal(int, object) # node_id, decoded_frame
 

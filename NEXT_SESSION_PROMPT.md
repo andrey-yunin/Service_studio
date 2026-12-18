@@ -1,5 +1,50 @@
 # Next Session Prompt: Service Studio DDS-240
 
+## Точка останова — 18.12.2026: Photometer — сканирование, график и микшер
+
+Фотометр в Studio доведён до рабочего стендового инструмента:
+
+- `domain/photometer.py` — контракт `0x0401 SCAN`, `0x0404
+  PHOTOMETER_SCAN_CHANNELS`, `0xF401 SRV_PHOTOMETER_SET_GAIN`;
+  `PhotometerScanTransaction` принимает несколько DATA (каналы, `seq=0x80`,
+  DONE `0xFF` для пакета / канал для одиночного), `PhotometerGainTransaction`
+  проверяет ACK + DONE с селектором канала. Статусы, цвета и бейдж CAL — там же.
+- `views/photometer_graph.py` — QPainter-график на 180 с, 7 трасс по цветам длин
+  волн, Raw/mV, разрывы для отсутствующих каналов.
+- Вкладка Photometer — только измерение: Start/Stop (500 мс), Raw/mV, CSV,
+  зелёные/жёлтые/красные ячейки, `Gain 0xNN` из `DATA byte 6`. Управление
+  усилением с вкладки убрано.
+- Микшер — в `DeviceControlPanelDialog` («Control Panel: Node 0x50»), группа
+  «Photometer mixer — MCP41100 wiper (0xF401)» под Configuration: 7 строк
+  (каналы 1..7), слайдер + спинбокс `0..255`, запись на отпускание слайдера /
+  завершение ввода, кнопки «Apply all» и «Reset 0x80». Пакет идёт сигналом
+  `photometer_mixer_requested` -> `AppController._apply_photometer_mixer` ->
+  общий `_apply_photometer_gains` (последовательно, по одному каналу).
+- `application/conductor_emulator_service.py` — `send_photometer_command()`
+  (`<HBB4x`: команда, канал, wiper); `domain/dds240_decoder.py` — имена
+  `0x0404`, `0xF401`; `tests/test_photometer.py` — 18 тестов.
+
+Тесты: `test_photometer.py` 18 PASS; `test_photometer + test_motion +
+test_engineering_diagnostics + test_executor_alignment` 224 PASS; полный прогон
+**633 PASS / 1 pre-existing FAIL**
+(`test_thermo_poll_schedule::test_constants_match_conductor_sources`, нет
+`STM32H723_mother_board/App/Inc/Dispatcher/thermo_monitor.h`).
+
+Важно по железу: прошивка фотометра после переименования (`0x0404` +
+`0xF401`, build `text 42252`) на момент записи **не прошита**. На плате может
+быть предыдущий образ с `0x0405`, который Studio уже не отправляет.
+
+Следующие шаги:
+
+1. Прошить `STM32F103_photometer/Debug/STM32F103_photometer.elf`.
+2. Проверить в панели ноды микшер: запись канала, Apply all, Reset 0x80;
+   убедиться, что вкладка Photometer показывает новый wiper из DATA.
+3. Прогнать SCAN_CHANNELS в графике, затем реальный тёмный отсчёт и воду
+   (лампа физически выключена/включена), при одном усилении.
+4. После устойчивого сигнала — калибровка `0x0402`; до этого `0xE509` — норма.
+
+---
+
 ## Точка останова — 17.11.2026: Photometer приведён к унифицированному протоколу
 
 Прошивка фотометра закоммичена (`9d14e6e`): magic `0x55AAEEFF`, структура

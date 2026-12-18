@@ -152,6 +152,22 @@ class ConductorEmulatorService:
         except Exception as exc:
             return BroadcastExchangeResult(False, error=str(exc))
 
+    async def send_photometer_command(self, interface, node, cmd_code, channel=0,
+                                      data0=0, *, window_ms=1000, on_frame=None):
+        """Directed Photometer command: SCAN/SCAN_CHANNELS return channel DATA frames."""
+        try:
+            payload = struct.pack("<HBB4x", cmd_code, channel & 0xFF, data0 & 0xFF)
+            frame = RawCanFrame(
+                build_can_id(PRIORITY_HIGH, MSG_TYPE_COMMAND, node, ADDR_CONDUCTOR_EMULATOR),
+                payload)
+            options = {"stop_after_done": cmd_code}
+            if on_frame is not None:
+                loop = asyncio.get_running_loop()
+                options["on_frame"] = lambda raw: loop.call_soon_threadsafe(on_frame, raw)
+            return await self._exchange(interface, frame, window_ms, **options)
+        except Exception as exc:
+            return BroadcastExchangeResult(False, error=str(exc))
+
     async def send_command(
         self, interface: str, node_id: int, cmd_code: int, channel: int, param: int,
         *, window_ms: int = 150, complete_response: bool = False,
