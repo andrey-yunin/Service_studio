@@ -65,6 +65,14 @@ def scan_channels_frames(timestamp=1792652400.125):
     )
 
 
+def single_channel_frames(channel=2, raw=777, timestamp=1792652400.125):
+    return (
+        ack(CMD_PHOTOMETER_SCAN),
+        data(channel, 0, raw, 0x80, timestamp=timestamp),
+        done(CMD_PHOTOMETER_SCAN, channel),
+    )
+
+
 def parse_scan(frames, command=CMD_PHOTOMETER_SCAN_CHANNELS, channel=None):
     transaction = PhotometerScanTransaction(NODE, command, channel)
     for raw in frames:
@@ -222,7 +230,7 @@ def test_photometer_view_applies_live_status_colors_and_gaps(app):
     assert "#B7791F" in view.channel_cells[4].state_label.styleSheet()
     assert "#B42318" in view.channel_cells[5].state_label.styleSheet()
     assert "not returned" in view.channel_cells[6].state_label.text()
-    assert "Gain 0x80" in view.channel_cells[1].state_label.text()
+    assert "Gain 0x80" in view.channel_cells[1].toolTip()
 
     samples = view.graph.samples()
     assert view.graph.sample_count() == 1
@@ -230,19 +238,19 @@ def test_photometer_view_applies_live_status_colors_and_gaps(app):
     view.close()
 
 
-def test_photometer_view_start_stop_and_csv(app, tmp_path):
+def test_photometer_view_is_observe_only_and_exports_csv(app, tmp_path):
     from views.participant_views import PhotometerView
 
     view = PhotometerView()
     view.update_identity(dict(addr=NODE, type_id=4, channels=8))
-    scans = []
-    view.scan_requested.connect(scans.append)
-
-    view.start_scan()
-    assert scans == [NODE]
-    assert view.scan_button.text() == "Stop"
-    view.stop_scan()
-    assert view.scan_button.text() == "Start"
+    # Executor tab never sends commands: scans and Auto-poll live in the
+    # Conductor emulator node Control Panel.
+    assert not hasattr(view, "scan_requested")
+    assert not hasattr(view, "scan_button")
+    assert not hasattr(view, "auto_poll_check")
+    assert not hasattr(view, "scan_mode_selector")
+    assert not hasattr(view, "start_scan")
+    assert not hasattr(view, "stop_scan")
 
     view.apply_scan(parse_scan(scan_channels_frames()))
     path = view.export_csv(tmp_path / "photometer.csv")
@@ -255,6 +263,136 @@ def test_photometer_view_start_stop_and_csv(app, tmp_path):
     assert columns[4:8] == ["", "", "", ""]
     assert columns[8].startswith("96.")
     view.close()
+
+
+def test_photometer_view_tracks_single_channel_scan_visibility(app):
+    from views.participant_views import PhotometerView
+
+    view = PhotometerView()
+    view.update_identity(dict(addr=NODE, type_id=4, channels=8))
+    assert view.graph.visible_channels() == tuple(range(1, 8))
+
+    view.apply_scan(parse_scan(
+        single_channel_frames(5, 4321), command=CMD_PHOTOMETER_SCAN, channel=5))
+    assert view.graph.visible_channels() == (5,)
+    assert view.graph.samples()[-1][1] == {5: 4321.0}
+    assert "4321" in view.channel_cells[5].state_label.text()
+
+    view.apply_scan(parse_scan(scan_channels_frames()))
+    assert view.graph.visible_channels() == tuple(range(1, 8))
+    view.close()
+
+
+def test_photometer_node_panel_auto_poll_0x0401_and_0x0404(app):
+    from views.conductor_emulator_view import (
+        ConductorEmulatorView, DeviceControlPanelDialog,
+        PHOTOMETER_SCAN_PERIOD_MS)
+
+    panel = ConductorEmulatorView()
+    sent = []
+    panel.emulator_command_requested.connect(
+        lambda node, cmd, ch, value: sent.append((node, cmd, ch, value)))
+
+    dialog = DeviceControlPanelDialog(NODE, {"type_id": 0x04}, panel)
+    scan_check = dialog._photometer_poll_checks[CMD_PHOTOMETER_SCAN]
+    batch_check = dialog._photometer_poll_checks[CMD_PHOTOMETER_SCAN_CHANNELS]
+    assert not scan_check.isChecked() and not batch_check.isChecked()
+    assert dialog.photometer_poll_timer.interval() == PHOTOMETER_SCAN_PERIOD_MS
+    assert not dialog.photometer_poll_timer.isActive()
+
+    # Batch Auto-poll (0x0404): off by default, sends at once and repeats.
+    batch_check.setChecked(True)
+    assert dialog.photometer_poll_timer.isActive()
+    assert sent[-1] == (NODE, CMD_PHOTOMETER_SCAN_CHANNELS, 0, 0)
+    dialog.photometer_poll_timer.timeout.emit()
+    assert sent[-1] == (NODE, CMD_PHOTOMETER_SCAN_CHANNELS, 0, 0)
+    batch_check.setChecked(False)
+    assert not dialog.photometer_poll_timer.isActive()
+    count = len(sent)
+
+    # Single-wavelength Auto-poll (0x0401): uses the selected Channel.
+    dialog.ch_spin.setValue(3)
+    scan_check.setChecked(True)
+    assert dialog.photometer_poll_timer.isActive()
+    assert sent[-1] == (NODE, CMD_PHOTOMETER_SCAN, 3, 0)
+    dialog.photometer_poll_timer.timeout.emit()
+    assert len(sent) == count + 2
+    assert sent[-1] == (NODE, CMD_PHOTOMETER_SCAN, 3, 0)
+
+    # Switching wavelength while active sends the new channel at once.
+    dialog.ch_spin.setValue(5)
+    assert sent[-1] == (NODE, CMD_PHOTOMETER_SCAN, 5, 0)
+
+    # The two scan Auto-poll modes are mutually exclusive.
+    batch_check.setChecked(True)
+    assert not scan_check.isChecked()
+    assert sent[-1] == (NODE, CMD_PHOTOMETER_SCAN_CHANNELS, 0, 0)
+    dialog.ch_spin.setValue(4)
+    assert sent[-1] == (NODE, CMD_PHOTOMETER_SCAN_CHANNELS, 0, 0)
+
+    # Closing the panel stops polling and clears the Auto-poll UI state.
+    dialog.close()
+    assert not dialog.photometer_poll_timer.isActive()
+    assert not scan_check.isChecked() and not batch_check.isChecked()
+    batch_check.setChecked(True)
+    assert dialog.photometer_poll_timer.isActive()
+    dialog.reject()
+    assert not dialog.photometer_poll_timer.isActive()
+    assert not batch_check.isChecked()
+    panel.close()
+
+
+def test_photometer_graph_cycle_grows_from_zero_and_resets_after_180s(app):
+    from views.photometer_graph import PhotometerGraph
+
+    graph = PhotometerGraph()
+    assert graph.cycle_start() is None
+    graph.append_sample(1000.0, {1: 100.0, 2: 50.0})
+    graph.append_sample(1179.0, {1: 200.0})
+    assert graph.sample_count() == 2
+    assert graph.cycle_start() == 1000.0
+
+    # A sample at t0 + 180 s starts a new cycle instead of scrolling the window.
+    graph.append_sample(1180.0, {1: 300.0})
+    assert graph.sample_count() == 1
+    assert graph.cycle_start() == 1180.0
+    assert graph.samples()[0] == (1180.0, {1: 300.0})
+
+    graph.resize(800, 300)
+    graph.grab()
+    graph.clear()
+    assert graph.cycle_start() is None
+    assert graph.samples() == ()
+    graph.close()
+
+
+def test_photometer_graph_auto_scale_follows_recent_values(app):
+    from views.photometer_graph import PhotometerGraph
+
+    graph = PhotometerGraph()
+    assert graph.y_max() == pytest.approx(65535.0)
+
+    graph.append_sample(1000.0, {1: 40000.0})
+    assert graph.y_max() == pytest.approx(44000.0)
+
+    # Once the high sample is older than the auto-scale window, the ceiling
+    # falls back to the current low level instead of staying at the old peak.
+    graph.append_sample(1003.5, {1: 500.0})
+    assert graph.y_max() == pytest.approx(550.0)
+
+    graph.append_sample(1004.0, {1: 60000.0})
+    assert graph.y_max() == pytest.approx(66000.0)
+
+    # Only the visible channels contribute to the scale.
+    graph.set_visible_channels((2,))
+    graph.append_sample(1004.5, {1: 30000.0, 2: 1200.0})
+    assert graph.y_max() == pytest.approx(1320.0)
+    graph.set_visible_channels((1,))
+    assert graph.y_max() == pytest.approx(66000.0)
+
+    graph.resize(800, 300)
+    graph.grab()
+    graph.close()
 
 
 def test_photometer_node_panel_mixer_sends_service_gain(app):
@@ -370,6 +508,78 @@ def test_controller_sets_all_gains_sequentially(app):
                     for channel in range(1, 8)]
     assert not controller._photometer_pending
     view.close()
+
+
+def test_controller_photometer_single_channel_scan_updates_graph(app):
+    from main import AppController
+    from views.participant_views import PhotometerView
+
+    controller = AppController()
+    view = PhotometerView()
+    view.update_identity(dict(addr=NODE, type_id=4, channels=8))
+    reported = []
+    controller.discovery.discovered_nodes = {NODE: dict(addr=NODE, type_id=4)}
+    controller._scan_readiness_error = lambda *_: ""
+    controller._record_active_command_frames = lambda _: ()
+    controller._emit_panel_exchange = lambda *_: None
+    controller.window = SimpleNamespace(
+        photometer_view=view,
+        statusBar=lambda: SimpleNamespace(showMessage=lambda _: None),
+        conductor_emulator_view=SimpleNamespace(
+            mock_mode_enabled=lambda: False,
+            command_result_received=SimpleNamespace(
+                emit=lambda *args: reported.append(args))),
+        can_workbench_view=SimpleNamespace(
+            apply_current_config=lambda: True,
+            auto_file_logging_enabled=lambda: False,
+            service=SimpleNamespace(
+                config=SimpleNamespace(interface="unused"),
+                get_adapter_snapshot=lambda: None)))
+
+    class Service:
+        async def send_photometer_command(self, interface, node, command,
+                                          channel=0, data0=0, **kwargs):
+            assert (node, command, channel, data0) == (
+                NODE, CMD_PHOTOMETER_SCAN, 2, 0)
+            return BroadcastExchangeResult(
+                True, single_channel_frames(2, 777))
+
+    controller.conductor_emulator = Service()
+    asyncio.run(controller._run_photometer_command(
+        NODE, CMD_PHOTOMETER_SCAN, 2))
+    assert view.graph.sample_count() == 1
+    assert view.graph.samples()[-1][1] == {2: 777.0}
+    assert view.graph.visible_channels() == (2,)
+    assert "777" in view.channel_cells[2].state_label.text()
+    assert not controller._photometer_pending
+    assert reported[-1][0] == NODE and "DONE" in reported[-1][1]
+    view.close()
+
+
+def test_controller_routes_panel_scan_0x0401_through_photometer(app):
+    from main import AppController
+
+    controller = AppController()
+    controller.discovery.discovered_nodes = {NODE: dict(addr=NODE, type_id=4)}
+    controller.window = SimpleNamespace(
+        conductor_emulator_view=SimpleNamespace(
+            mock_mode_enabled=lambda: False,
+            command_result_received=SimpleNamespace(
+                emit=lambda *args: None)),
+        statusBar=lambda: SimpleNamespace(showMessage=lambda _: None))
+    calls = []
+
+    async def fake_run(node, command, channel, param):
+        calls.append((node, command, channel, param))
+
+    controller._run_photometer_command = fake_run
+
+    async def run():
+        controller.handle_emulator_command(NODE, CMD_PHOTOMETER_SCAN, 3, 0)
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+    assert calls == [(NODE, CMD_PHOTOMETER_SCAN, 3, 0)]
 
 
 def test_passive_photometer_frames_do_not_update_the_graph(app):

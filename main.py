@@ -72,8 +72,6 @@ class AppController:
         self.window.conductor_emulator_view.emulator_command_requested.connect(self.handle_emulator_command)
         self.window.conductor_emulator_view.motion_command_requested.connect(self.handle_emulator_command)
         self.window.conductor_emulator_view.health_poll_toggled.connect(self._set_health_polling)
-        self.window.photometer_view.scan_requested.connect(
-            lambda node: self.handle_emulator_command(node, CMD_PHOTOMETER_SCAN_CHANNELS, 0, 0))
         # The node control panel owns the gain mixer (service plane, 0xF401).
         self.window.conductor_emulator_view.photometer_mixer_requested.connect(
             lambda node, gains: asyncio.create_task(
@@ -536,7 +534,8 @@ class AppController:
                 self.window.conductor_emulator_view.command_result_received.emit(node_id, f"NOT SENT: {exc}")
                 return
         if (self.discovery.discovered_nodes.get(node_id, {}).get("type_id") == 0x04
-                and cmd_code in (CMD_PHOTOMETER_SCAN_CHANNELS, CMD_SRV_PHOTOMETER_SET_GAIN)):
+                and cmd_code in (CMD_PHOTOMETER_SCAN, CMD_PHOTOMETER_SCAN_CHANNELS,
+                                 CMD_SRV_PHOTOMETER_SET_GAIN)):
             reason = self._photometer_not_sent_reason()
             if reason:
                 self.window.conductor_emulator_view.command_result_received.emit(

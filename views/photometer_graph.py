@@ -1,7 +1,9 @@
-"""Rolling 180-second Photometer graph drawn with QPainter.
+"""Growing 180-second Photometer graph drawn with QPainter.
 
-Only channels present in a received capture contribute a point. A missing
-channel breaks its trace instead of being drawn at zero.
+The X axis is a fixed 0..180 s cycle: the trace grows from the left edge to the
+right one, and at 180 s the buffer resets and a new cycle starts with the
+arriving sample. Only channels present in a received capture contribute a
+point; a missing channel breaks its trace instead of being drawn at zero.
 """
 
 from collections import deque
@@ -15,6 +17,12 @@ from domain.photometer import PHOTOMETER_WAVELENGTHS_NM, raw_to_mv
 
 GRAPH_WINDOW_SECONDS = 180
 GRAPH_CHANNELS = tuple(range(1, 8))
+
+# The Y axis follows the recent signal, not the whole 180 s cycle. After a gain
+# step is wound back down the scale returns to the low values within a few
+# samples instead of staying pinned to the old peak until the cycle reset.
+GRAPH_AUTO_SCALE_SECONDS = 3
+GRAPH_AUTO_SCALE_HEADROOM = 1.10
 
 # Distinct by wavelength: violet -> blue -> green -> amber -> red.
 CHANNEL_COLORS = {
@@ -35,11 +43,15 @@ TEXT_COLOR = "#344054"
 
 class PhotometerGraph(QWidget):
     WINDOW_SECONDS = GRAPH_WINDOW_SECONDS
+    AUTO_SCALE_SECONDS = GRAPH_AUTO_SCALE_SECONDS
+    AUTO_SCALE_HEADROOM = GRAPH_AUTO_SCALE_HEADROOM
     CHANNELS = GRAPH_CHANNELS
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._samples: deque[tuple[float, dict[int, float]]] = deque(maxlen=4096)
+        self._cycle_start: float | None = None
+        self._visible_channels = tuple(self.CHANNELS)
         self._unit = "raw"
         self.setMinimumSize(360, 190)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -62,15 +74,32 @@ class PhotometerGraph(QWidget):
             except (TypeError, ValueError):
                 continue
         timestamp = float(timestamp)
+        if self._cycle_start is None:
+            self._cycle_start = timestamp
+        elif timestamp - self._cycle_start >= self.WINDOW_SECONDS:
+            self._samples.clear()
+            self._cycle_start = timestamp
         self._samples.append((timestamp, values))
-        cutoff = timestamp - self.WINDOW_SECONDS
-        while self._samples and self._samples[0][0] < cutoff:
-            self._samples.popleft()
         self.update()
 
     def clear(self):
         self._samples.clear()
+        self._cycle_start = None
         self.update()
+
+    def cycle_start(self):
+        return self._cycle_start
+
+    def set_visible_channels(self, channels):
+        selected = set(channels)
+        visible = tuple(channel for channel in self.CHANNELS if channel in selected)
+        if not visible:
+            raise ValueError("Photometer graph needs at least one channel")
+        self._visible_channels = visible
+        self.update()
+
+    def visible_channels(self):
+        return self._visible_channels
 
     def set_unit(self, unit):
         if unit not in ("raw", "mV"):
@@ -94,18 +123,32 @@ class PhotometerGraph(QWidget):
         return QRectF(66, 18, max(20, self.width() - 206),
                       max(20, self.height() - 50))
 
-    def _y_max(self, start, end):
+    def _full_scale(self):
+        return 5120.0 if self._unit == "mV" else 65535.0
+
+    def y_max(self):
+        """Current auto-scaled Y ceiling for the visible channels.
+
+        Only samples from the last ``AUTO_SCALE_SECONDS`` are considered, so
+        winding a channel gain back down also lowers the scale. The 10 %
+        headroom keeps the live trace just below the top of the plot.
+        """
+        if not self._samples:
+            return self._full_scale()
+        cutoff = self._samples[-1][0] - self.AUTO_SCALE_SECONDS
         peak = 0.0
         found = False
         for timestamp, values in self._samples:
-            if not start <= timestamp <= end:
+            if timestamp < cutoff:
                 continue
-            for raw in values.values():
-                peak = max(peak, self._convert(raw))
+            for channel in self._visible_channels:
+                if channel not in values:
+                    continue
+                peak = max(peak, self._convert(values[channel]))
                 found = True
         if not found or peak <= 0:
-            return 5120.0 if self._unit == "mV" else 65535.0
-        return peak * 1.10
+            return self._full_scale()
+        return peak * self.AUTO_SCALE_HEADROOM
 
     def _format_value(self, value):
         return f"{value:.1f}" if self._unit == "mV" else f"{value:.0f}"
@@ -117,12 +160,11 @@ class PhotometerGraph(QWidget):
         plot = self._plot_rect()
 
         if self._samples:
-            end = self._samples[-1][0]
-            start = end - self.WINDOW_SECONDS
+            start = self._cycle_start if self._cycle_start is not None else self._samples[0][0]
         else:
-            end = 0.0
-            start = -float(self.WINDOW_SECONDS)
-        y_max = self._y_max(start, end)
+            start = 0.0
+        end = start + self.WINDOW_SECONDS
+        y_max = self.y_max()
 
         self._draw_grid(painter, plot, y_max)
         if not self._samples:
@@ -147,8 +189,8 @@ class PhotometerGraph(QWidget):
                              Qt.AlignRight | Qt.AlignVCenter,
                              self._format_value(value))
 
-        for offset in range(-self.WINDOW_SECONDS, 1, 30):
-            x = plot.left() + (offset + self.WINDOW_SECONDS) / self.WINDOW_SECONDS * plot.width()
+        for offset in range(0, self.WINDOW_SECONDS + 1, 30):
+            x = plot.left() + offset / self.WINDOW_SECONDS * plot.width()
             painter.setPen(QPen(QColor(GRID_COLOR), 1))
             painter.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()))
             painter.setPen(QColor(TEXT_COLOR))
@@ -166,7 +208,7 @@ class PhotometerGraph(QWidget):
 
     def _draw_series(self, painter, plot, start, end, y_max):
         span = max(y_max, 1e-9)
-        for channel in self.CHANNELS:
+        for channel in self._visible_channels:
             painter.setPen(QPen(QColor(CHANNEL_COLORS[channel]), 1.8))
             path = None
             for timestamp, values in self._samples:
@@ -179,7 +221,15 @@ class PhotometerGraph(QWidget):
                         path = None
                     continue
                 x = plot.left() + (timestamp - start) / self.WINDOW_SECONDS * plot.width()
-                value = min(self._convert(raw), y_max)
+                value = self._convert(raw)
+                if value > y_max:
+                    # The auto-scale has moved below an older peak; break the
+                    # trace instead of drawing a misleading flat plateau at
+                    # the top of the plot.
+                    if path is not None:
+                        painter.drawPath(path)
+                        path = None
+                    continue
                 y = plot.bottom() - value / span * plot.height()
                 if path is None:
                     path = QPainterPath()
@@ -196,7 +246,7 @@ class PhotometerGraph(QWidget):
     def _draw_legend(self, painter, plot):
         x = plot.right() + 12
         y = plot.top() + 2
-        for channel in self.CHANNELS:
+        for channel in self._visible_channels:
             painter.setPen(QPen(QColor(CHANNEL_COLORS[channel]), 2))
             painter.drawLine(QPointF(x, y + 7), QPointF(x + 18, y + 7))
             painter.setPen(QColor(TEXT_COLOR))

@@ -37,6 +37,8 @@ from PySide6.QtWidgets import (
 
 from domain.dds240_decoder import CAN_ADDR_CONDUCTOR
 from domain.photometer import (
+    CMD_PHOTOMETER_SCAN,
+    CMD_PHOTOMETER_SCAN_CHANNELS,
     CMD_SRV_PHOTOMETER_SET_GAIN,
     PHOTOMETER_WAVELENGTHS_NM,
 )
@@ -117,6 +119,9 @@ SECURITY_KEYS = {
     0xF006: 0xDEAD,  # FACTORY_RESET
 }
 
+# Conductor-side photometer scan cadence for the Control Panel Auto-poll.
+PHOTOMETER_SCAN_PERIOD_MS = 500
+
 
 def request_service_key(parent, command):
     """The common protected-command prompt; cancellation sends no command."""
@@ -160,6 +165,11 @@ class DeviceControlPanelDialog(QDialog):
         self._reset_expected_uid = None
         self._uart_diagnostics = UartDiagnosticsService(
             self.parent_view.emulator_command_requested.emit, self._show_uart_diagnostics)
+        self._photometer_poll_checks = {}
+        self._photometer_poll_command = None
+        self.photometer_poll_timer = QTimer(self)
+        self.photometer_poll_timer.setInterval(PHOTOMETER_SCAN_PERIOD_MS)
+        self.photometer_poll_timer.timeout.connect(self._emit_photometer_poll)
         self._build_ui()
         self.parent_view.device_log_received.connect(self._on_device_log)
         self.parent_view.command_result_received.connect(self._on_command_result)
@@ -316,6 +326,8 @@ class DeviceControlPanelDialog(QDialog):
             if self.node_id not in self.parent_view._last_params_global:
                 self.param_spin.setValue(4)
         config_vlayout.addWidget(self.param_spin)
+        if self.info.get("type_id") == 0x04:
+            self.ch_spin.valueChanged.connect(self._on_photometer_channel_changed)
         if motion:
             self.param_spin.setSingleStep(1)
             self.motion_steps = QSpinBox()
@@ -424,7 +436,30 @@ class DeviceControlPanelDialog(QDialog):
                     btn.setToolTip("Current firmware returns NACK INVALID_PARAM; protocol test only.")
                     btn.setEnabled(False)
                 btn.clicked.connect(self._make_sender(cmd_code, needs_ch, needs_param))
-                cmds_vlayout.addWidget(btn)
+                if type_id == 0x04 and cmd_code in (
+                        CMD_PHOTOMETER_SCAN, CMD_PHOTOMETER_SCAN_CHANNELS):
+                    # Conductor Action panel: every photometer scan button keeps
+                    # its single-shot behaviour and gains an off-by-default
+                    # Auto-poll sibling, like Get Status (F007).
+                    row_layout = QHBoxLayout()
+                    row_layout.addWidget(btn)
+                    poll_check = QCheckBox("Auto-poll")
+                    if cmd_code == CMD_PHOTOMETER_SCAN:
+                        poll_check.setToolTip(
+                            f"Repeat SCAN (0x0401) for the selected channel every "
+                            f"{PHOTOMETER_SCAN_PERIOD_MS} ms; off by default")
+                    else:
+                        poll_check.setToolTip(
+                            f"Repeat SCAN_CHANNELS (0x0404) every "
+                            f"{PHOTOMETER_SCAN_PERIOD_MS} ms; off by default")
+                    poll_check.toggled.connect(
+                        lambda checked, command=cmd_code:
+                        self._on_photometer_poll_toggled(command, checked))
+                    row_layout.addWidget(poll_check)
+                    cmds_vlayout.addLayout(row_layout)
+                    self._photometer_poll_checks[cmd_code] = poll_check
+                else:
+                    cmds_vlayout.addWidget(btn)
                 
         cmds_vlayout.addStretch()
         left_layout.addWidget(commands_group)
@@ -519,17 +554,73 @@ class DeviceControlPanelDialog(QDialog):
     def accept(self):
         self._stop_thermo_work()
         self.poll_timer.stop()
+        self._stop_photometer_poll()
         super().accept()
+
+    def closeEvent(self, event):
+        self._stop_thermo_work()
+        self.poll_timer.stop()
+        self._stop_photometer_poll()
+        super().closeEvent(event)
 
     def reject(self):
         self._stop_thermo_work()
         self.poll_timer.stop()
+        self._stop_photometer_poll()
         super().reject()
 
     def _append_log(self, text: str):
         import time
         t = time.strftime("%H:%M:%S")
         self.console.append(f"[{t}] {text}")
+
+    # ------------------------------------------------------------------
+    # Photometer Auto-poll (Action panel)
+    #
+    # The Conductor emulator owns all photometer commands: 0x0401 scans one
+    # channel selected in Configuration, 0x0404 scans channels 1..7. Each
+    # button keeps its single send; its Auto-poll checkbox repeats the same
+    # command every 500 ms (off by default). Only one of the two may poll.
+    # ------------------------------------------------------------------
+    def _on_photometer_poll_toggled(self, command: int, checked: bool) -> None:
+        checkbox = self._photometer_poll_checks.get(command)
+        if checkbox is None:
+            return
+        if checked:
+            for other_command, other_checkbox in self._photometer_poll_checks.items():
+                if other_command != command and other_checkbox.isChecked():
+                    other_checkbox.blockSignals(True)
+                    other_checkbox.setChecked(False)
+                    other_checkbox.blockSignals(False)
+            self._photometer_poll_command = command
+            self.photometer_poll_timer.start()
+            self._emit_photometer_poll()
+            return
+        if self._photometer_poll_command == command:
+            self._stop_photometer_poll()
+
+    def _stop_photometer_poll(self) -> None:
+        self.photometer_poll_timer.stop()
+        self._photometer_poll_command = None
+        for checkbox in self._photometer_poll_checks.values():
+            if checkbox.isChecked():
+                checkbox.blockSignals(True)
+                checkbox.setChecked(False)
+                checkbox.blockSignals(False)
+
+    def _emit_photometer_poll(self) -> None:
+        command = self._photometer_poll_command
+        if command is None:
+            return
+        self._make_sender(
+            command, command == CMD_PHOTOMETER_SCAN, False)()
+
+    def _on_photometer_channel_changed(self, _value) -> None:
+        # Switching the channel while SCAN (0x0401) Auto-poll is active sends
+        # the new wavelength immediately instead of waiting for the next tick.
+        if (self._photometer_poll_command == CMD_PHOTOMETER_SCAN
+                and self.photometer_poll_timer.isActive()):
+            self._emit_photometer_poll()
 
     # ------------------------------------------------------------------
     # Photometer mixer (service plane, 0xF401)

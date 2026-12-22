@@ -14,20 +14,21 @@ from PySide6.QtWidgets import (
     QMenu,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QHBoxLayout,
     QWidget,
     QTableWidget,
     QTableWidgetItem,
     QHeaderView,
-    QCheckBox,
     QTextEdit,
 )
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont, QColor, QAction, QKeySequence
 from domain.can_status import metric_name
 from domain.heater_cooler import CHANNEL_NAMES, STATE_NAMES, HeaterStatus
 from domain.photometer import (
+    CMD_PHOTOMETER_SCAN,
     COLOR_ERROR,
     COLOR_UNKNOWN,
     PHOTOMETER_WAVELENGTHS_NM,
@@ -510,19 +511,14 @@ class HeaterCoolerView(ParticipantView):
 
 
 class PhotometerView(ParticipantView):
-    scan_requested = Signal(int)
+    """Observe Photometer command results; all commands are sent from the Conductor emulator."""
 
-    SCAN_PERIOD_MS = 500
     ACTIVE_CHANNELS = range(1, 8)
 
     def __init__(self):
-        self._scan_timer = None
         super().__init__(
             "Photometer", 0x50, 0x04,
             [f"{wavelength} nm" for wavelength in PHOTOMETER_WAVELENGTHS_NM])
-        self._scan_timer = QTimer(self)
-        self._scan_timer.setInterval(self.SCAN_PERIOD_MS)
-        self._scan_timer.timeout.connect(self._emit_scan)
 
     def _build_ui(self):
         main_layout = QHBoxLayout(self)
@@ -530,25 +526,38 @@ class PhotometerView(ParticipantView):
         left_layout = QVBoxLayout()
         left_layout.addWidget(self._build_identity_group())
         left_layout.addWidget(self._build_channel_group())
-        left_layout.addWidget(self._build_controls_group())
+        left_layout.addWidget(self._build_display_group())
         left_layout.addStretch()
 
         right_layout = QVBoxLayout()
         right_layout.addWidget(self._build_graph_group(), stretch=3)
         right_layout.addWidget(self._build_stats_group(), stretch=1)
 
-        main_layout.addLayout(left_layout, stretch=3)
-        main_layout.addLayout(right_layout, stretch=4)
+        main_layout.addLayout(left_layout, stretch=2)
+        main_layout.addLayout(right_layout, stretch=5)
         self._configure_channel_cells()
 
-    def _build_controls_group(self) -> QGroupBox:
-        group = QGroupBox("Scan")
-        layout = QGridLayout(group)
+    def _build_channel_group(self) -> QGroupBox:
+        """Compact, equal-width channel cells; the graph gets the width back."""
+        group = super()._build_channel_group()
+        layout = group.layout()
+        for column in range(4):
+            layout.setColumnStretch(column, 1)
+        for cell in self.channel_cells:
+            cell.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            cell.setFixedHeight(72)
+            cell.state_label.setWordWrap(False)
+            cell.state_label.setFixedHeight(34)
+            cell.state_label.setSizePolicy(
+                QSizePolicy.Preferred, QSizePolicy.Fixed)
+            cell.state_label.setMinimumWidth(0)
+            cell.layout().setContentsMargins(4, 3, 4, 3)
+            cell.layout().setSpacing(2)
+        return group
 
-        self.scan_button = QPushButton("Start")
-        self.scan_button.clicked.connect(self._toggle_scan)
-        layout.addWidget(self.scan_button, 0, 0, 1, 2)
-        layout.addWidget(QLabel(f"Period {self.SCAN_PERIOD_MS} ms"), 0, 2, 1, 2)
+    def _build_display_group(self) -> QGroupBox:
+        group = QGroupBox("Display")
+        layout = QGridLayout(group)
 
         self.unit_selector = QComboBox()
         self.unit_selector.addItem("Raw", "raw")
@@ -556,25 +565,26 @@ class PhotometerView(ParticipantView):
         self.unit_selector.currentIndexChanged.connect(self._select_unit)
         self.export_button = QPushButton("Export CSV")
         self.export_button.clicked.connect(self.export_csv)
-        layout.addWidget(QLabel("Graph unit"), 1, 0)
-        layout.addWidget(self.unit_selector, 1, 1)
-        layout.addWidget(self.export_button, 1, 2, 1, 2)
+        layout.addWidget(QLabel("Graph unit"), 0, 0)
+        layout.addWidget(self.unit_selector, 0, 1)
+        layout.addWidget(self.export_button, 0, 2, 1, 2)
 
         self.exchange_label = QLabel("No scan received")
         self.exchange_label.setWordWrap(True)
         self.exchange_label.setStyleSheet(f"color: {COLOR_UNKNOWN};")
-        layout.addWidget(self.exchange_label, 2, 0, 1, 4)
+        layout.addWidget(self.exchange_label, 1, 0, 1, 4)
 
-        # Gain is a device setpoint, not a measurement control: the mixer lives
-        # in the node control panel (service command 0xF401), so this tab only
-        # displays the applied wiper from the DATA frame.
-        gain_hint = QLabel("Gain is set in the node control panel (0xF401 mixer).")
-        gain_hint.setWordWrap(True)
-        layout.addWidget(gain_hint, 3, 0, 1, 4)
+        # Executor tabs only observe command execution. Scans and gain belong to
+        # the Conductor emulator node Control Panel (Action / Photometer mixer).
+        hint = QLabel(
+            "Observation only: scans (0x0401/0x0404) and gain (0xF401) are sent "
+            "from the Conductor emulator node Control Panel.")
+        hint.setWordWrap(True)
+        layout.addWidget(hint, 2, 0, 1, 4)
         return group
 
     def _build_graph_group(self) -> QGroupBox:
-        group = QGroupBox("Photometry — last 180 s")
+        group = QGroupBox("Photometry — 180 s cycle")
         layout = QVBoxLayout(group)
         self.graph = PhotometerGraph()
         layout.addWidget(self.graph)
@@ -589,7 +599,10 @@ class PhotometerView(ParticipantView):
         no_diode = self.channel_cells[0]
         no_diode.setTitle("340 nm")
         no_diode.setEnabled(False)
-        no_diode.state_label.setText("340 nm — no diode (masked in SCAN_CHANNELS)")
+        no_diode.setToolTip(
+            "340 nm has no photodiode on this board; "
+            "the channel is masked in SCAN_CHANNELS.")
+        no_diode.state_label.setText("no diode")
         no_diode.state_label.setStyleSheet(f"color: {COLOR_UNKNOWN};")
         no_diode.level.setValue(0)
         no_diode.level.setStyleSheet("")
@@ -597,33 +610,6 @@ class PhotometerView(ParticipantView):
             cell = self.channel_cells[channel]
             cell.setEnabled(True)
             cell.setTitle(f"{PHOTOMETER_WAVELENGTHS_NM[channel]} nm")
-
-    def _toggle_scan(self):
-        if self._scan_timer.isActive():
-            self.stop_scan()
-        else:
-            self.start_scan()
-
-    def start_scan(self):
-        if not self.online:
-            self.exchange_label.setText("Photometer is not discovered")
-            self.exchange_label.setStyleSheet(f"color: {COLOR_ERROR};")
-            return
-        self._scan_timer.start()
-        self.scan_button.setText("Stop")
-        self._emit_scan()
-
-    def stop_scan(self):
-        if self._scan_timer is not None:
-            self._scan_timer.stop()
-        if hasattr(self, "scan_button"):
-            self.scan_button.setText("Start")
-
-    def _emit_scan(self):
-        if not self.online:
-            self.stop_scan()
-            return
-        self.scan_requested.emit(self.current_node_id)
 
     def _select_unit(self, _index):
         self.graph.set_unit(self.unit_selector.currentData())
@@ -634,17 +620,21 @@ class PhotometerView(ParticipantView):
         badge = calibration_badge(status)
         prefix = f"{badge} " if badge else ""
         cell.state_label.setText(
-            f"{prefix}{scan_status_name(status)}\n"
-            f"Raw {reading.raw}\n"
-            f"{reading.mv:.1f} mV\n"
-            f"Gain 0x{reading.gain_code:02X} ({reading.gain_code})")
+            f"{prefix}Raw {reading.raw}\n"
+            f"{reading.mv:.0f} mV · 0x{reading.gain_code:02X}")
         cell.state_label.setStyleSheet(f"color: {color}; font-weight: bold;")
+        cell.setToolTip(
+            f"{scan_status_name(status)}\n"
+            f"Raw {reading.raw}\n"
+            f"{reading.mv:.2f} mV\n"
+            f"Gain 0x{reading.gain_code:02X} ({reading.gain_code})")
         cell.level.setValue(max(0, min(100, round(reading.raw * 100 / 65535))))
         cell.level.setStyleSheet(f"QProgressBar::chunk {{ background-color: {color}; }}")
 
-    def _set_channel_unknown(self, cell, text, color):
+    def _set_channel_unknown(self, cell, text, color, tooltip=""):
         cell.state_label.setText(text)
         cell.state_label.setStyleSheet(f"color: {color};")
+        cell.setToolTip(tooltip)
         cell.level.setValue(0)
         cell.level.setStyleSheet("")
 
@@ -657,6 +647,15 @@ class PhotometerView(ParticipantView):
         readings = getattr(transaction, "readings", None) or {}
         error = getattr(transaction, "error", "") or ""
         message = getattr(transaction, "message", "") or ""
+        command = getattr(transaction, "command", 0)
+        # Single-channel SCAN (0x0401) is observed on its own wavelength; a
+        # batch SCAN_CHANNELS (0x0404) returns the graph to all seven channels.
+        if command == CMD_PHOTOMETER_SCAN:
+            channel = getattr(transaction, "channel", None)
+            if channel in self.graph.CHANNELS:
+                self.graph.set_visible_channels((channel,))
+        elif transaction is not None:
+            self.graph.set_visible_channels(self.ACTIVE_CHANNELS)
         no_data_failure = (not readings
                            and (error or not getattr(transaction, "ok", False)))
 
@@ -665,12 +664,13 @@ class PhotometerView(ParticipantView):
             cell = self.channel_cells[channel]
             if reading is None:
                 if no_data_failure:
+                    detail = error or message or "scan failed"
                     self._set_channel_unknown(
-                        cell, f"no data\n{error or message or 'scan failed'}",
-                        COLOR_ERROR)
+                        cell, "no data", COLOR_ERROR, detail)
                 else:
                     self._set_channel_unknown(
-                        cell, "not returned\n(no value inferred)", COLOR_UNKNOWN)
+                        cell, "not returned", COLOR_UNKNOWN,
+                        "No value inferred for this channel.")
             else:
                 self._apply_reading(cell, reading)
 
@@ -719,10 +719,8 @@ class PhotometerView(ParticipantView):
         return path
 
     def clear_identity(self):
-        timer = getattr(self, "_scan_timer", None)
-        if timer is not None:
-            timer.stop()
         self.graph.clear()
+        self.graph.set_visible_channels(self.ACTIVE_CHANNELS)
         super().clear_identity()
         self._configure_channel_cells()
         for channel in self.ACTIVE_CHANNELS:
@@ -730,7 +728,6 @@ class PhotometerView(ParticipantView):
                 self.channel_cells[channel], "not scanned", COLOR_UNKNOWN)
         self.exchange_label.setText("No scan received")
         self.exchange_label.setStyleSheet(f"color: {COLOR_UNKNOWN};")
-        self.scan_button.setText("Start")
 
 
 
