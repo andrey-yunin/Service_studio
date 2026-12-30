@@ -114,6 +114,10 @@ SERVICE_COMMANDS = [
     ("Factory Reset (0xF006)", 0xF006, False, False, ""),
 ]
 
+# Common service commands go through the regular sender for every device type;
+# the thermo exchange gate is only for temperature and channel-map commands.
+SERVICE_COMMAND_CODES = {entry[1] for entry in SERVICE_COMMANDS}
+
 SECURITY_KEYS = {
     0xF002: 0x55AA,  # REBOOT
     0xF006: 0xDEAD,  # FACTORY_RESET
@@ -1029,12 +1033,18 @@ class DeviceControlPanelDialog(QDialog):
                     self._append_log(f"ERROR: Invalid Node ID {param} (0x{param:X}). Allowed: 0x{minimum:02X}..0x{maximum:02X} ({minimum}..{maximum} decimal).")
                     return
             
-            if self.info.get("type_id") == 0x02:
+            if (self.info.get("type_id") == 0x02
+                    and cmd_code not in SERVICE_COMMAND_CODES):
                 if self._thermo_workflow_active() or not self._send_thermo(cmd_code, ch, param):
                     self._append_log("Exchange in progress; command not queued")
                 return
 
-            self._append_log(f"REQUEST cmd=0x{cmd_code:04X} ch={ch} param={param}")
+            fields = [f"cmd=0x{cmd_code:04X}"]
+            if needs_ch:
+                fields.append(f"ch={ch}")
+            if needs_param:
+                fields.append(f"param={param}")
+            self._append_log("REQUEST " + " ".join(fields))
             self.parent_view.record_command(self.node_id, cmd_code)
             
             self.parent_view._last_params_global[self.node_id] = (self.ch_spin.value(), self.param_spin.value())

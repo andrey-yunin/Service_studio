@@ -5,11 +5,11 @@ import time
 from PySide6.QtCore import QObject, Signal
 
 TYPE_NAMES = {
-    0x00: "NACK",
     0x01: "ACK",
     0x02: "DONE",
     0x03: "DATA",
     0x04: "ERROR",
+    0x05: "NACK",
 }
 
 COMMAND_NAMES = {

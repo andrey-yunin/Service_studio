@@ -84,6 +84,19 @@ class HostEmulatorView(QWidget):
         self.btn_sensor_all_temps.clicked.connect(lambda: self.command_requested.emit(0x9010, b""))
         sys_vlayout.addWidget(self.btn_sensor_all_temps)
 
+        # Single sensor request: one byte of sensor id
+        temp_layout = QHBoxLayout()
+        self.btn_sensor_temp = QPushButton("SENSOR_GET_TEMP (0x9011)")
+        self.btn_sensor_temp.clicked.connect(self._on_sensor_temp_clicked)
+        temp_layout.addWidget(self.btn_sensor_temp)
+
+        temp_layout.addWidget(QLabel("Sensor ID:"))
+        self.sensor_id_spin = QSpinBox()
+        self.sensor_id_spin.setRange(1, 8)
+        self.sensor_id_spin.setValue(1)
+        temp_layout.addWidget(self.sensor_id_spin)
+        sys_vlayout.addLayout(temp_layout)
+
         # INIT Command with Mask Parameter
         init_layout = QHBoxLayout()
         self.btn_init = QPushButton("INIT (0x1002)")
@@ -204,6 +217,10 @@ class HostEmulatorView(QWidget):
             except ValueError:
                 baudrate = 9600
             self.connect_requested.emit(actual_port, baudrate)
+
+    def _on_sensor_temp_clicked(self):
+        sensor_id = self.sensor_id_spin.value()
+        self.command_requested.emit(0x9011, bytes([sensor_id]))
 
     def _on_init_clicked(self):
         mask = self.init_mask_spin.value()
